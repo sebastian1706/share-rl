@@ -120,6 +120,67 @@ class ToNestedActionProcessorStep(ProcessorStep):
 
 
 @dataclass
+@ProcessorStepRegistry.register("teleop_tool_frame")
+class TeleopToolFrameProcessorStep(ProcessorStep):
+    """Re-express delta-teleop twists given in the TCP frame in the task-frame basis.
+
+    With ``teleop_frame="tcp"`` the operator commands translation and rotation along the
+    current tool axes. The twist is rotated by the current TCP orientation (read from the
+    robot, expressed in the active task frame), so everything downstream still sees
+    task-frame deltas and recorded actions keep their usual meaning.
+    """
+
+    robots: dict[str, Any] = field(default_factory=dict)
+    task_frame: dict[str, TaskFrame] = field(default_factory=dict)
+    enable: dict[str, bool] = field(default_factory=dict)
+
+    # Accepted key spellings per twist component, matching MatchTeleopToPolicyActionProcessorStep.
+    _LINEAR_KEYS = (("delta_x", "x.vel"), ("delta_y", "y.vel"), ("delta_z", "z.vel"))
+    _ANGULAR_KEYS = (("delta_rx", "wx.vel", "rx.vel"), ("delta_ry", "wy.vel", "ry.vel"), ("delta_rz", "wz.vel", "rz.vel"))
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
+        teleop_actions = complementary_data.get(TELEOP_ACTION_KEY)
+        if not isinstance(teleop_actions, dict):
+            return transition
+
+        new_teleop_actions = dict(teleop_actions)
+        for name, teleop_action in teleop_actions.items():
+            if not self.enable.get(name, False) or not isinstance(teleop_action, dict):
+                continue
+            frame = self.task_frame.get(name)
+            if frame is None or frame.space != ControlSpace.TASK:
+                continue
+
+            observation = self.robots[name].get_observation()
+            tcp_rotvec = [float(observation[f"{axis}.ee_pos"]) for axis in ("rx", "ry", "rz")]
+            task_from_tcp = Rotation.from_rotvec(tcp_rotvec)
+
+            rotated = dict(teleop_action)
+            for key_groups in (self._LINEAR_KEYS, self._ANGULAR_KEYS):
+                keys = [next((k for k in group if k in teleop_action), None) for group in key_groups]
+                if any(key is None for key in keys):
+                    continue
+                twist_tcp = [float(teleop_action[key]) for key in keys]
+                twist_task = task_from_tcp.apply(twist_tcp)
+                for key, value in zip(keys, twist_task):
+                    rotated[key] = float(value)
+            new_teleop_actions[name] = rotated
+
+        new_transition = transition.copy()
+        new_complementary_data = dict(complementary_data)
+        new_complementary_data[TELEOP_ACTION_KEY] = new_teleop_actions
+        new_transition[TransitionKey.COMPLEMENTARY_DATA] = new_complementary_data
+        return new_transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        """Leave feature specs unchanged."""
+        return features
+
+
+@dataclass
 @ProcessorStepRegistry.register("match_teleop_to_policy_action")
 class MatchTeleopToPolicyActionProcessorStep(ProcessorStep):
     """Normalize raw teleop inputs into the keyed learning-space action schema.

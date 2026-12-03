@@ -57,6 +57,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--positive-tail", type=int, default=3, help="Frames at the end of successful episodes labeled positive.")
     parser.add_argument("--test-ratio", type=float, default=0.2, help="Fraction of episodes held out for testing.")
+    parser.add_argument(
+        "--exclude-episodes",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Episode indices to leave out entirely, e.g. episodes whose success label is wrong.",
+    )
+    parser.add_argument(
+        "--random-shift",
+        type=int,
+        default=0,
+        help="Training-only augmentation: shift images randomly by up to this many pixels (0 = off).",
+    )
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--eval-freq", type=int, default=500)
@@ -170,6 +183,21 @@ def resize_images(batch: dict, image_keys: list[str], image_size: int) -> dict:
     return batch
 
 
+def random_shift(batch: dict, image_keys: list[str], pad: int) -> dict:
+    """DrQ-style augmentation: replicate-pad each image by `pad` px and crop back at a random offset."""
+    if pad <= 0:
+        return batch
+    for key in image_keys:
+        images = batch[key]
+        n, _, h, w = images.shape
+        padded = torch.nn.functional.pad(images, (pad, pad, pad, pad), mode="replicate")
+        offsets = torch.randint(0, 2 * pad + 1, (n, 2), device=images.device)
+        batch[key] = torch.stack(
+            [padded[i, :, dy : dy + h, dx : dx + w] for i, (dy, dx) in enumerate(offsets.tolist())]
+        )
+    return batch
+
+
 @torch.no_grad()
 def evaluate(policy, preprocessor, loader: DataLoader, image_keys: list[str], image_size: int) -> dict:
     policy.eval()
@@ -217,6 +245,14 @@ def run_training(args: argparse.Namespace) -> dict:
 
     dataset = LeRobotDataset(repo_id=args.repo_id, root=str(args.dataset_root))
     labels, episode_frames, successful_episodes = compute_relabeled_labels(dataset, args.positive_tail)
+    excluded = set(args.exclude_episodes or [])
+    unknown = excluded - set(episode_frames)
+    if unknown:
+        raise ValueError(f"--exclude-episodes lists episodes not in the dataset: {sorted(unknown)}")
+    if excluded:
+        episode_frames = {ep: frames for ep, frames in episode_frames.items() if ep not in excluded}
+        successful_episodes = successful_episodes - excluded
+        logging.info("Excluding episodes %s", sorted(excluded))
     train_frames, test_frames = split_episodes(episode_frames, successful_episodes, args.test_ratio, args.seed)
     logging.info(
         "Dataset: %d episodes (%d successful), %d frames, %d positive after relabeling (tail=%d)",
@@ -279,6 +315,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
         batch = preprocessor(batch)
         batch = resize_images(batch, image_keys, args.image_size)
+        batch = random_shift(batch, image_keys, args.random_shift)
         batch[REWARD] = batch[REWARD].float().reshape(-1).to(device)
         loss, output_dict = policy.forward(batch)
         optimizer.zero_grad()

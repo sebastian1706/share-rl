@@ -38,6 +38,8 @@ class SpaceMouseConfig(TeleoperatorConfig):
 
     # buttons
     button_mapping: dict[int, dict[str, TeleopEvents | bool]] = field(default_factory=dict)
+    # Report IS_INTERVENTION whenever any motion axis is deflected (human takes over from the policy).
+    include_intervention_event: bool = False
 
 
 

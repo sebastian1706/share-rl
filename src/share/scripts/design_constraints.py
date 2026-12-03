@@ -306,7 +306,7 @@ class WorkspaceConstraintDesigner:
             rec = self._record_for_robot(primitive_name, robot_name)
             key = (primitive_name, robot_name)
             new_origin_world = task_pose_to_world_pose(current_in_frame[robot_name], frame.origin)
-            print("Origin", new_origin_worldo)
+            print("Origin", new_origin_world)
             new_origin_world = [float(v) for v in new_origin_world]
 
             frame.origin = list(new_origin_world)
@@ -575,7 +575,10 @@ def design_constraints(cfg: DesignConstraintsConfig):
         log_say("Stop calibration", play_sounds=cfg.play_sounds, blocking=True)
 
 
-if __name__ == "__main__":
+def main():
     import experiments
-
     design_constraints()
+
+
+if __name__ == "__main__":
+    main()

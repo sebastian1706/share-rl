@@ -49,6 +49,7 @@ These devices natively output Cartesian velocities / deltas.
 * **To `VEL` / `FORCE` / `RELATIVE POS`:** Map the deltas directly (with appropriate scaling).
 * **To `ABSOLUTE POS`:** Numerically integrate the delta against a virtual setpoint to generate an absolute Cartesian pose, then apply the manifold projections (6D/3D/2D representations).
 * **To `ControlSpace.JOINT`:** Require **Inverse Kinematics (IK)** to translate Cartesian deltas into Joint angle deltas.
+* **TCP-frame teleop (`processor.teleop_frame="tcp"`):** Before this step, `TeleopToolFrameProcessorStep` rotates the raw linear and angular deltas from the current tool axes into the task-frame basis using the TCP orientation read from the robot. Everything downstream (and every recorded action) stays in the task frame; only the operator's axes change. The default `"task"` keeps the deltas on the task-frame axes.
 
 
 ### Type B: Absolute Joint Teleoperators (Leader Arms)

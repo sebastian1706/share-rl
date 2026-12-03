@@ -39,6 +39,7 @@ from share.processor.action import (
     InterventionActionProcessorStep,
     DiscretizeGripperProcessorStep,
     RelativeFrameActionProcessor,
+    TeleopToolFrameProcessorStep,
     ToJointActionProcessorStep
 )
 from share.processor.info import (
@@ -163,6 +164,9 @@ class ManipulationPrimitiveProcessorConfig:
     observation: ObservationConfig = field(default_factory=ObservationConfig)
     gripper: GripperConfig = field(default_factory=GripperConfig)
     kinematics: KinematicsConfig = field(default_factory=KinematicsConfig)
+    # Frame of delta-teleop (e.g. SpaceMouse) twists: "task" = task-frame axes,
+    # "tcp" = current tool axes (TASK-space task frames only).
+    teleop_frame: Literal["task", "tcp"] | dict[str, Literal["task", "tcp"]] = "task"
 
 
 @dataclass
@@ -272,8 +276,21 @@ class ManipulationPrimitiveConfig(EnvConfig, ChoiceRegistry):
         except TypeError:
             pass
 
+        action_pipeline_steps.append(
+            AddTeleopActionAsComplimentaryDataStep(teleoperators=teleop_dict)  # this checks events and should come after Add*EventsAsInfoStep's
+        )
+
+        teleop_frame = copy_per_robot(self.processor.teleop_frame, list(robot_dict))
+        if any(value == "tcp" for value in teleop_frame.values()):
+            action_pipeline_steps.append(
+                TeleopToolFrameProcessorStep(
+                    robots=robot_dict,
+                    task_frame=self.task_frame,
+                    enable={name: value == "tcp" for name, value in teleop_frame.items()},
+                )
+            )
+
         action_pipeline_steps.extend([
-            AddTeleopActionAsComplimentaryDataStep(teleoperators=teleop_dict),  # this checks events and should come after Add*EventsAsInfoStep's
             ToNestedActionProcessorStep(
                 task_frame=self.task_frame,
                 gripper_enable=self.processor.gripper.enable,

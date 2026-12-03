@@ -80,7 +80,7 @@ all = [
 
 [project.scripts]
 share-record = "share.scripts.record:main"
-share-design-constraints = "share.scripts.design_constraints:design_constraints"
+share-design-constraints = "share.scripts.design_constraints:main"
 share-train = "share.scripts.train:main"
 share-eval = "share.scripts.eval_on_dataset:main"
 share-workspace = "share.scripts.robot_workspace:main"

@@ -404,12 +404,14 @@ def act_with_policy(
                     variant = env.config.primitives[active_primitive].task_description or active_primitive
                     publish_segment(active_primitive, variant)
                     logging.info(
-                        "[ACTOR] adaptive_episode primitive=%s variant=%s success=%s reward=%.3f length=%d",
+                        "[ACTOR] adaptive_episode primitive=%s variant=%s success=%s reward=%.3f length=%d "
+                        "intervention=%.0f%%",
                         active_primitive,
                         variant,
                         segment_state["success"],
                         segment_state["reward_sum"],
                         segment_state["total_steps"],
+                        100.0 * segment_state["intervention_steps"] / max(segment_state["total_steps"], 1),
                     )
                     applied_parameter_updates += apply_parameter_updates_from_queue(
                         policies=policies,

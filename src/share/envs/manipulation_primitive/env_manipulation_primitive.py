@@ -57,10 +57,7 @@ class ManipulationPrimitive(gymnasium.Env):
             Standard gym ``(observation, reward, terminated, truncated, info)``
             values for one primitive step.
         """
-        self.apply_task_frames()
-        for name, robot in self.robot_dict.items():
-            robot.send_action(action.get(name, {}))
-
+        self._send_action(action)
         obs = self._get_observation()
 
         if self.display_cameras:
@@ -210,6 +207,12 @@ class ManipulationPrimitive(gymnasium.Env):
             for axis in range(min(len(self.task_frame[name].target), len(pose))):
                 self.task_frame[name].target[axis] = float(pose[axis])
 
+    def _send_action(self, action: dict[str, dict[str, float]]) -> None:
+        """Re-send the task frames and forward one nested action to every robot."""
+        self.apply_task_frames()
+        for name, robot in self.robot_dict.items():
+            robot.send_action(action.get(name, {}))
+
     def _get_observation(self):
         """Collect raw camera pixels and robot observations into one dict."""
         obs_dict = {}
@@ -307,15 +310,11 @@ class OpenLoopTrajectoryPrimitive(ManipulationPrimitive):
 
         Returns:
             Standard gym ``(observation, reward, terminated, truncated, info)``
-            values after executing up to the configured internal robot
-            steps.
+            values after commanding the configured internal robot steps; the
+            observation is read once, after the last one.
         """
         substeps = max(1, int(self._substeps_per_step))
-        obs = self._get_observation()
-        reward = 0.0
-        terminated = False
-        truncated = False
-        for _ in range(substeps):
+        for substep_index in range(substeps):
             self._trajectory_substeps += 1
             alpha = self._trajectory_substeps / float(self._duration_substeps)
             scripted_pose = self.open_loop_config.target_pose_at(
@@ -325,13 +324,14 @@ class OpenLoopTrajectoryPrimitive(ManipulationPrimitive):
             )
             self._set_live_task_frame_pose(scripted_pose)
             scripted_action = self._action_from_pose(scripted_pose)
-            obs, step_reward, terminated, truncated, _info = super().step(scripted_action)
-            reward += step_reward
             self._trajectory_progress = min(1.0, alpha)
             self._primitive_complete = alpha >= 1.0
-            if terminated or truncated:
-                break
+            if substep_index < substeps - 1:
+                # Only command intermediate substeps: a full observation waits for a fresh
+                # camera frame and would stretch the trajectory far beyond duration_s.
+                self._send_action(scripted_action)
 
+        obs, reward, terminated, truncated, _info = super().step(scripted_action)
         return obs, reward, terminated, truncated, self._get_info()
 
     def _set_live_task_frame_pose(self, pose_by_robot: dict[str, list[float]]) -> None:

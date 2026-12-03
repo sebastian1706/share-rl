@@ -103,7 +103,8 @@ class SpaceMouse(Teleoperator, HasTeleopEvents):
         self.latest_data["gripper_pos"] = [0] * 4
         self._last_gripper_pos = config.initial_gripper_pos
         self._has_gripper = self.config.gripper_close_button_idx is not None and self.config.gripper_open_button_idx is not None
-        self._gripper_state: int = 1
+        # 1 = open, 0 = closed; same mapping as send_feedback().
+        self._gripper_state: int = 1 - round(config.initial_gripper_pos)
         self._event_states: dict[str, bool] = {
             data["event"]: False for data in self.config.button_mapping.values()
         }
@@ -207,6 +208,10 @@ class SpaceMouse(Teleoperator, HasTeleopEvents):
 
             # Expose current toggle state
             events[event] = self._event_states[event]
+
+        if self.config.include_intervention_event:
+            motion = self.latest_data.get("action", [0.0] * 6)
+            events[TeleopEvents.IS_INTERVENTION] = any(abs(v) > 0.0 for v in motion)
 
         return events
 

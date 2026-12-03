@@ -98,7 +98,11 @@ class FootSwitchHandler:
 
     def stop(self):
         self.running = False
-        self.device.ungrab()
+        try:
+            self.device.ungrab()
+        except OSError:
+            # The device is not grabbed (see __init__), so ungrab fails with EINVAL.
+            pass
 
     def reset(self):
         self.events = {name: False for name in self.event_names}

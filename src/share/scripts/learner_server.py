@@ -340,6 +340,26 @@ def add_actor_information_and_train(
         if not did_optimize:
             time.sleep(0.01)
 
+    # Also checkpoint on shutdown (e.g. Ctrl+C), so stopping between save_freq steps keeps the weights.
+    if cfg.save_checkpoint:
+        for primitive_id in registry.adaptive_ids:
+            step = optimization_steps[primitive_id]
+            if step > 0 and step % cfg.save_freq != 0 and step < registry.online_step_budgets[primitive_id]:
+                logging.info("[LEARNER] [%s] saving final checkpoint at optimization_step=%s", primitive_id, step)
+                save_training_checkpoint(
+                    cfg=cfg,
+                    primitive_id=primitive_id,
+                    optimization_step=step,
+                    online_steps=registry.online_step_budgets[primitive_id],
+                    interaction_message=last_interaction_messages.get(primitive_id),
+                    policy=policies[primitive_id],
+                    optimizers=optimizers[primitive_id],
+                    replay_buffer=replay_buffers[primitive_id],
+                    fps=cfg.env.fps,
+                    preprocessor=preprocessors.get(primitive_id),
+                    postprocessor=postprocessors.get(primitive_id),
+                )
+
     shutdown_event.set()
     return {"optimization_steps": optimization_steps}
 
@@ -740,40 +760,103 @@ def initialize_offline_replay_buffers(
                     external_root,
                 )
                 demo_dataset = LeRobotDataset(repo_id=repo_id, root=str(external_root))
-                demo_buffer = ReplayBuffer.from_lerobot_dataset(
-                    lerobot_dataset=demo_dataset,
-                    capacity=min(len(demo_dataset), remaining),
-                    device=device,
-                    storage_device=storage_device,
-                    state_keys=state_keys,
-                    optimize_memory=False,
+                env_fps = getattr(cfg.env, "fps", None) or demo_dataset.fps
+                stride = max(1, round(demo_dataset.fps / env_fps))
+                if stride * env_fps != demo_dataset.fps:
+                    raise ValueError(
+                        f"[LEARNER] Demo fps {demo_dataset.fps} is not a multiple of env fps {env_fps}."
+                    )
+                episode_lengths = [
+                    int(end) - int(begin)
+                    for begin, end in zip(
+                        demo_dataset.meta.episodes["dataset_from_index"],
+                        demo_dataset.meta.episodes["dataset_to_index"],
+                    )
+                ]
+                num_demo_transitions = sum(-(-length // stride) for length in episode_lengths)
+                if num_demo_transitions > remaining:
+                    raise ValueError(
+                        f"[LEARNER] {num_demo_transitions} demo transitions for '{primitive_id}' do not fit the "
+                        f"{remaining} free slots of the offline buffer (offline_buffer_capacity={capacity}). "
+                        "Raise the policy's offline_buffer_capacity."
+                    )
+                added = _stream_lerobot_dataset_into_buffer(demo_dataset, offline_buffer, state_keys, stride=stride)
+                logging.info(
+                    "[LEARNER] Added %d demo transitions for '%s' (%s Hz demos, stride %d)",
+                    added,
+                    primitive_id,
+                    demo_dataset.fps,
+                    stride,
                 )
-                # Copy all demo transitions (no intervention filter needed for pre-collected demos)
-                size = len(demo_buffer)
-                for logical_idx in range(size - 1, -1, -1):
-                    idx = (demo_buffer.position - size + logical_idx) % demo_buffer.capacity
-                    state = {k: demo_buffer.states[k][idx].unsqueeze(0) for k in demo_buffer.states}
-                    next_state = {k: demo_buffer.next_states[k][idx].unsqueeze(0) for k in demo_buffer.states}
-                    ci = (
-                        {k: demo_buffer.complementary_info[k][idx].unsqueeze(0) for k in demo_buffer.complementary_info_keys}
-                        if demo_buffer.has_complementary_info
-                        else None
-                    )
-                    offline_buffer.add(
-                        state=state,
-                        action=demo_buffer.actions[idx].unsqueeze(0),
-                        reward=float(demo_buffer.rewards[idx]),
-                        next_state=next_state,
-                        done=bool(demo_buffer.dones[idx]),
-                        truncated=bool(demo_buffer.truncateds[idx]),
-                        complementary_info=ci,
-                    )
-                    if len(offline_buffer) >= capacity:
-                        break
 
         offline_replay_buffers[primitive_id] = offline_buffer
 
     return offline_replay_buffers
+
+
+def _stream_lerobot_dataset_into_buffer(
+    dataset: LeRobotDataset,
+    buffer: ReplayBuffer,
+    state_keys: Any,
+    stride: int = 1,
+) -> int:
+    """Add the frames of ``dataset`` to ``buffer`` as (s, a, r, s', done) transitions.
+
+    Same transition semantics as ``ReplayBuffer.from_lerobot_dataset``, but frames are added one
+    at a time: that helper first materializes every transition (each image twice) in a Python list,
+    which for image demos can need more RAM than the buffer itself.
+
+    ``stride > 1`` replays demos recorded at a higher rate than the env (e.g. 30 Hz demos for a
+    10 Hz env): one transition per ``stride`` frames, with the mean action over the window (actions
+    are velocities, so this keeps the displacement), the max reward and done if any frame was done.
+    Returns the number of transitions added.
+    """
+    complementary_keys = [key for key in dataset[0] if key.startswith("complementary_info.")]
+    episode_index = dataset.hf_dataset.with_format(None)["episode_index"]
+    num_frames = len(dataset)
+    added = 0
+    start = 0
+    while start < num_frames:
+        end = start
+        while end + 1 < num_frames and episode_index[end + 1] == episode_index[start]:
+            end += 1
+        # Frames start..end form one episode.
+        anchors = list(range(start, end + 1, stride))
+        current = dataset[anchors[0]]
+        for position, frame_index in enumerate(anchors):
+            window = [current] + [dataset[i] for i in range(frame_index + 1, min(frame_index + stride, end + 1))]
+            done = any(bool(frame[DONE].item()) for frame in window)
+            reward = max(float(frame[REWARD].item()) for frame in window)
+            action = torch.stack([frame[ACTION] for frame in window]).mean(dim=0)
+            following = dataset[anchors[position + 1]] if position + 1 < len(anchors) else None
+            state = {key: current[key].unsqueeze(0) for key in state_keys}
+            next_state = state
+            if not done and following is not None:
+                next_state = {key: following[key].unsqueeze(0) for key in state_keys}
+            complementary_info = None
+            if complementary_keys:
+                complementary_info = {
+                    key[len("complementary_info."):]: (
+                        current[key].unsqueeze(0) if isinstance(current[key], torch.Tensor) else current[key]
+                    )
+                    for key in complementary_keys
+                }
+            buffer.add(
+                state=state,
+                action=action.unsqueeze(0),
+                reward=reward,
+                next_state=next_state,
+                done=done,
+                # Matches from_lerobot_dataset: truncation is not stored in LeRobot datasets yet.
+                truncated=False,
+                complementary_info=complementary_info,
+            )
+            added += 1
+            if done or following is None:
+                break
+            current = following
+        start = end + 1
+    return added
 
 
 def _resolve_external_offline_dataset_root(

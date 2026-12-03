@@ -113,7 +113,6 @@ class OnObservationThreshold(Transition):
     def evaluate(self, obs: dict[str, Any], info: dict[str, Any]) -> Outcome:
         value = to_scalar(resolve_value(obs, self.obs_key))
         fired = compare(value, self.threshold, self.operator)
-        print(f"THRESHOLD {self.obs_key}: {value:.1f}", self.operator, self.threshold, "?", fired)
         return Outcome(
             terminated=fired,
             reward=self.additional_reward,
