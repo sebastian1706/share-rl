@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import random
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from lerobot.cameras.realsense import RealSenseCameraConfig
@@ -25,7 +27,9 @@ from share.envs.manipulation_primitive.config_manipulation_primitive import (
     ObservationConfig,
     OpenLoopTrajectoryPrimitiveConfig,
     OpenLoopTrajectorySpec,
+    PrimitiveEntryContext,
 )
+from share.envs.manipulation_primitive.env_manipulation_primitive import ManipulationPrimitive
 from share.envs.manipulation_primitive.task_frame import (
     ControlMode,
     ControlSpace,
@@ -52,6 +56,19 @@ from share.teleoperators.spacemouse import SpaceMouseConfig
 
 # Keyboard flag that sends approach/insert/retract back to the teleop reset primitive.
 ABORT_TO_RESET_EVENT = "abort_to_reset"
+# Runtime value holding the start pose measured from the clamp pose (world xyz + extrinsic xyz Euler).
+MEASURED_START_POSE_KEY = "measured_start_pose"
+
+
+def _apply_runtime_origin(config: ManipulationPrimitiveConfig, env: ManipulationPrimitive, key: str | None) -> None:
+    """Re-anchor the task frame at a runtime pose, if one was measured."""
+    if key is None:
+        return
+    origin = env.get_runtime_value(key)
+    if origin is None:
+        raise RuntimeError(f"Runtime pose '{key}' missing; enter it through the measure primitive first.")
+    for frame in config.task_frame.values():
+        frame.origin = [float(v) for v in origin]
 
 
 def _processor(
@@ -151,6 +168,12 @@ class RandomizedOpenLoopTargetPrimitiveConfig(OpenLoopTrajectoryPrimitiveConfig)
 
     # Half-width of the uniform offset per axis, in task-frame units (m / rad).
     target_noise: list[float] = field(default_factory=lambda: [0.0] * 6)
+    # Runtime pose that replaces the task-frame origin on entry (None keeps the configured origin).
+    origin_runtime_key: str | None = None
+
+    def on_entry(self, env: ManipulationPrimitive, entry_context: PrimitiveEntryContext | None) -> None:
+        _apply_runtime_origin(self, env, self.origin_runtime_key)
+        super().on_entry(env, entry_context)
 
     def resolve_trajectory(self, entry_context):
         start_pose, goal_pose = super().resolve_trajectory(entry_context)
@@ -162,6 +185,77 @@ class RandomizedOpenLoopTargetPrimitiveConfig(OpenLoopTrajectoryPrimitiveConfig)
         return start_pose, goal_pose
 
 
+@ManipulationPrimitiveConfig.register_subclass("runtime_origin_move_delta")
+@dataclass
+class RuntimeOriginMoveDeltaPrimitiveConfig(MoveDeltaPrimitiveConfig):
+    """move_delta whose task-frame origin is replaced by a runtime pose on entry."""
+
+    origin_runtime_key: str | None = None
+
+    def on_entry(self, env: ManipulationPrimitive, entry_context: PrimitiveEntryContext | None) -> None:
+        _apply_runtime_origin(self, env, self.origin_runtime_key)
+        super().on_entry(env, entry_context)
+
+
+@ManipulationPrimitiveConfig.register_subclass("measure_clamp_start")
+@dataclass
+class MeasureClampStartPrimitiveConfig(ManipulationPrimitiveConfig):
+    """Holds the arm, measures the clamp (object_perception_ros) and stores the start pose.
+
+    Entry blocks for ~6 s (tracking reset + pose averaging) while the controller holds the
+    pose. On success ``primitive_complete`` is set and the start pose is written to
+    ``MEASURED_START_POSE_KEY``; on failure it stays unset (the graph returns to reset).
+    """
+
+    calibration_path: str = ""
+    robot_ip: str = "192.168.12.240"
+    hand_eye_path: str | None = None
+    # share-rl cameras that are the perception camera too (the D405 as policy camera): they are
+    # closed while the perception container's camera service runs, then reopened.
+    handover_camera_names: list[str] = field(default_factory=list)
+    # Largest accepted distance between measured and calibrated start pose; guards against
+    # a mismatched object or a bad registration.
+    max_start_shift_m: float = 0.05
+
+    def make(self, robot_dict, teleop_dict, cameras, device: str = "cpu"):
+        env, env_processor, action_processor = super().make(robot_dict, teleop_dict, cameras, device)
+        env.uses_autonomous_step = True
+        return env, env_processor, action_processor
+
+    def on_entry(self, env: ManipulationPrimitive, entry_context: PrimitiveEntryContext | None) -> None:
+        from experiments.envs import clamp_pose
+
+        start_pose, _target_pose = self.resolve_targets(entry_context)
+        env.set_target_pose(start_pose, info_key=self.target_pose_info_key)
+        env.apply_task_frames()
+        calibration = clamp_pose.load_calibration(self.calibration_path)
+        handover = [env.cameras[name] for name in self.handover_camera_names]
+        try:
+            for camera in handover:
+                camera.disconnect()
+            if handover:
+                clamp_pose.start_camera_service(clamp_pose.PERCEPTION_DIR)
+            base_object = clamp_pose.measure_object_in_base(self.robot_ip, self.hand_eye_path)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            logging.error("Clamp pose measurement failed: %s", error)
+            return
+        finally:
+            if handover:
+                try:
+                    clamp_pose.stop_camera_service(clamp_pose.PERCEPTION_DIR)
+                finally:
+                    for camera in handover:
+                        camera.connect()
+        measured = clamp_pose.start_pose_from_object(base_object, calibration["start_in_object"])
+        shift = float(np.linalg.norm(np.subtract(measured[:3], calibration["start_pose"][:3])))
+        if shift > self.max_start_shift_m:
+            logging.error("Measured start pose %.0f mm from the calibrated one; rejected.", 1e3 * shift)
+            return
+        logging.info("Measured start pose %s (%.1f mm from calibration)", [round(v, 4) for v in measured], 1e3 * shift)
+        env.set_runtime_value(MEASURED_START_POSE_KEY, measured)
+        env._primitive_complete = True
+
+
 @EnvConfig.register_subclass("ur5e_peg_insertion")
 @dataclass
 class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
@@ -169,6 +263,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
 
     Graph with a start pose (mode B ``start_pose`` or mode A measured ``insert_origin``):
         reset --success--> approach --complete--> insert --success/time limit--> retract
+        (with lever_angle_deg != 0: insert --success--> lever --complete--> retract)
         retract --complete--> approach   (episodes repeat without the operator)
         approach/insert/retract --key "r"--> reset   (recover, e.g. regrasp the peg)
     Without one, ``approach`` is skipped, insert keeps the entry orientation and retract
@@ -192,6 +287,9 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     soft_real_time: bool = True
     # SpaceMouse axes in reset/insert: "tcp" follows the tool axes, "task" the task-frame axes.
     teleop_frame: str = "tcp"
+    # SpaceMouse rotation axes that stay active (in teleop_frame); the others are ignored,
+    # e.g. ["rz"] turns only about the tool shaft. Translation is unaffected.
+    teleop_rotation_axes: list[str] = field(default_factory=lambda: ["rx", "ry", "rz"])
     # RealSense D455 (replaced the D435 261922074611), recorded as observation.images.main.
     camera_serial_number: str = "234322306177"
     # Optional second camera, recorded as observation.images.d405 (--env.use_second_camera=true).
@@ -202,6 +300,16 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # 2026-12-02; re-check it whenever the camera moves. None keeps the full frame.
     main_camera_crop: list[int] | None = field(default_factory=lambda: [330, 580, 240, 240])
     second_camera_serial_number: str = "260322272294"
+    # Camera the policy (and the reward classifier) sees. "d455": the fixed D455 above, recorded as
+    # observation.images.main. "d405": the D405 wrist camera (new mount 2026-12), recorded as
+    # observation.images.wrist; it moves with the tool, so the image is relative to the peg and the
+    # clamp position on the rail does not matter. D455 datasets, classifiers and checkpoints do
+    # not fit a d405 run (other image key): record new demos and train a new classifier.
+    # With clamp_start_calibration the D405 is handed to the perception container during measure.
+    policy_camera: str = "d455"
+    # Crop (top, left, height, width) of the D405 frame (848x480) before the 128x128 resize.
+    # None keeps the full frame (squeezed to a square).
+    wrist_camera_crop: list[int] | None = None
     # /dev/input/event<N> of the foot switch. None resolves it from foot_switch_by_id, since the
     # event number changes across reboots and replugging.
     foot_switch_event: int | None = None
@@ -224,6 +332,17 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
         default_factory=lambda: [-0.4396, 0.1897, 0.1094, -3.1101, -0.1749, 3.1291]
     )
     workspace_half_size_m: float = 0.03
+    # Mode B with a clamp-relative start pose: calibration from `python -m experiments.envs.clamp_pose`
+    # (scan pose + start pose in the clamp frame). Then reset --success--> scan (move to the scan
+    # pose) --> measure (FoundationPose on the D405 via object_perception_ros, ~6 s) --> approach,
+    # and approach/insert are anchored at the measured start pose instead of start_pose.
+    # Needs the perception container running on the D405 (so use_second_camera=False).
+    clamp_start_calibration: str | None = None
+    # Measure the clamp again after every retract (otherwise only after the reset primitive).
+    rescan_every_episode: bool = False
+    scan_move_duration_s: float = 4.0
+    # hand_eye.json for the D405 (None: newest in ~/Documents/lerobot_ur/outputs/hand_eye).
+    clamp_hand_eye_path: str | None = None
     # Uniform offset of the start pose per episode, lateral to the tool axis.
     start_xy_noise_m: float = 0.003
     start_move_duration_s: float = 4.0
@@ -236,6 +355,10 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # this depth along the start pose's tool z (seated: 17-19 mm). The image rules out "deep but
     # beside the latch", the depth rules out "in the slot but not seated". None disables the gate.
     success_min_depth_m: float | None = 0.0165
+    # Optional upper depth gate (start-pose frame, m), combined with the classifier: a seated peg
+    # cannot go deeper than the slot bottom, so it rejects "deep beside the latch". Measured
+    # 2026-12-03 (gw92_3, clamp_start_calibration): seated 13.4-15.7 mm, beside the latch up to 19.6 mm.
+    success_max_depth_m: float | None = None
 
     # Mode A. Stale: measured with the previous clamp, re-measure before use_hole_frame=True.
     # Measured 2026-11-02 15:50 with share-design-constraints after the clamp moved
@@ -259,6 +382,13 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # Pulled straight back along the tool axis, so it also works for a tilted hole.
     retract_distance_m: float = 0.05
     retract_duration_s: float = 1.5
+    # After a detected success, rotate the peg about the tool tip (the TCP) by this angle before
+    # retracting, e.g. to lever the latch. 0 disables the lever primitive. The axis is a tool axis:
+    # "ry" tilts the handle across the DIN rail, "rx" along it, "rz" twists about the shaft.
+    # A positive "ry" swings the handle towards tool -x; use a negative angle for the other side.
+    lever_angle_deg: float = 0.0
+    lever_axis: str = "ry"
+    lever_duration_s: float = 2.0
     closed_gripper_position: float = 1.0
     # The tool (screwdriver) stays in the gripper, so the gripper is held closed everywhere.
     # True lets the SpaceMouse buttons open/close it in reset, e.g. to regrasp.
@@ -286,8 +416,26 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             if not event_path.name.startswith("event"):
                 raise FileNotFoundError(f"Foot switch not found at {self.foot_switch_by_id}; is it plugged in?")
             self.foot_switch_event = int(event_path.name.removeprefix("event"))
+        measure_clamp = self.clamp_start_calibration is not None
+        clamp_calibration = None
+        if measure_clamp:
+            from experiments.envs import clamp_pose
 
-        crop = {"main": tuple(self.main_camera_crop)} if self.main_camera_crop else None
+            if self.use_hole_frame:
+                raise ValueError("clamp_start_calibration needs use_hole_frame=False (mode B).")
+            if self.use_second_camera:
+                raise ValueError("clamp_start_calibration: use policy_camera='d405' instead of use_second_camera.")
+            clamp_calibration = clamp_pose.load_calibration(self.clamp_start_calibration)
+
+        if self.policy_camera not in ("d455", "d405"):
+            raise ValueError(f"policy_camera must be 'd455' or 'd405', got {self.policy_camera!r}")
+        wrist_policy_camera = self.policy_camera == "d405"
+        if wrist_policy_camera and self.use_second_camera:
+            raise ValueError("policy_camera='d405' already uses the D405; drop use_second_camera.")
+        if wrist_policy_camera:
+            crop = {"wrist": tuple(self.wrist_camera_crop)} if self.wrist_camera_crop else None
+        else:
+            crop = {"main": tuple(self.main_camera_crop)} if self.main_camera_crop else None
         free_gripper = GripperConfig(enable=True, discretize=True)
         # Keep the peg clamped while inserting and retracting.
         holding_gripper = GripperConfig(enable=False, static_pos=self.closed_gripper_position)
@@ -309,6 +457,12 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             # SpaceMouse frame 180 deg about x (flip y, z and their rotations) so pushing the cap
             # down moves along tool +z while staying right-handed.
             action_scale = [s * sign for s, sign in zip(action_scale, [1, -1, -1, 1, -1, -1])]
+        unknown_axes = set(self.teleop_rotation_axes) - {"rx", "ry", "rz"}
+        if unknown_axes:
+            raise ValueError(f"teleop_rotation_axes accepts rx, ry, rz; got {sorted(unknown_axes)}")
+        for index, axis in enumerate(("rx", "ry", "rz"), start=3):
+            if axis not in self.teleop_rotation_axes:
+                action_scale[index] = 0.0
         # Start closed so a held peg is not dropped when the script starts.
         self.teleop = SpaceMouseConfig(
             action_scale=action_scale,
@@ -316,9 +470,17 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             # Touching the SpaceMouse takes over from the insert policy (human-in-the-loop RL).
             include_intervention_event=True,
         )
-        self.cameras = {
-            "main": RealSenseCameraConfig(serial_number_or_name=self.camera_serial_number),
-        }
+        if wrist_policy_camera:
+            # Same color profile as the perception container's D405 service.
+            self.cameras = {
+                "wrist": RealSenseCameraConfig(
+                    serial_number_or_name=self.second_camera_serial_number, fps=30, width=848, height=480
+                ),
+            }
+        else:
+            self.cameras = {
+                "main": RealSenseCameraConfig(serial_number_or_name=self.camera_serial_number),
+            }
         if self.use_second_camera:
             self.cameras["d405"] = RealSenseCameraConfig(serial_number_or_name=self.second_camera_serial_number)
         two_cameras = len(self.cameras) > 1
@@ -367,12 +529,13 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             hold_start_orientation = False
         else:
             origin_measured = False
-            if self.start_pose is not None:
+            if self.start_pose is not None or measure_clamp:
                 # Anchor insert (and approach) at the start pose, like the hole frame in mode A:
                 # pose, actions and bounds are relative to it along the tool axes, orientation
                 # stays near zero (no +-pi wrap), and the first insert observation is expressed in
                 # the same frame as approach's last one.
-                insert_origin = list(self.start_pose)
+                # With measure_clamp the origin is replaced on entry by the measured start pose.
+                insert_origin = list(clamp_calibration["start_pose"] if measure_clamp else self.start_pose)
                 half = float(self.workspace_half_size_m)
                 insert_min_pose = [-half] * 3 + [-0.2] * 3
                 insert_max_pose = [half] * 3 + [0.2] * 3
@@ -396,7 +559,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             start_target = [0.0] * 6
             start_noise = [float(self.start_xy_noise_m)] * 2 + [0.0] * 4
             start_duration_s = float(self.start_move_duration_s)
-            has_start_move = self.start_pose is not None
+            has_start_move = self.start_pose is not None or measure_clamp
 
         # Timed move to the per-episode start pose (randomized), from wherever reset or
         # retract ended. Press success in reset only once the peg is close to that pose.
@@ -415,6 +578,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
                 duration_s=start_duration_s,
             ),
             target_noise=start_noise,
+            origin_runtime_key=MEASURED_START_POSE_KEY if measure_clamp else None,
             processor=_processor(self.fps, holding_gripper, self.foot_switch_event, crop_params_dict=crop),
             notes="Scripted move to a randomized start pose in front of the hole.",
         )
@@ -422,7 +586,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
         # move_delta with a zero delta resolves non-absolute fixed axes to the entry pose;
         # a plain primitive would drive them to the absolute target. In mode A the orientation
         # is locked to the hole frame (rpy 0) instead.
-        insert_primitive = MoveDeltaPrimitiveConfig(
+        insert_primitive = RuntimeOriginMoveDeltaPrimitiveConfig(
             task_frame=TaskFrame(
                 target=[0.0] * 6,
                 space=ControlSpace.TASK,
@@ -435,6 +599,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
                 max_pose=insert_max_pose,
             ),
             delta=[0.0] * 6,
+            origin_runtime_key=MEASURED_START_POSE_KEY if measure_clamp else None,
             absolute_axes=["rx", "ry", "rz"] if origin_measured or hold_start_orientation else [],
             processor=_processor(
                 self.fps,
@@ -466,6 +631,9 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             notes="Scripted pull-out along the tool axis (tool -z).",
         )
 
+        lever_enabled = abs(float(self.lever_angle_deg)) > 0.0
+        # Successful inserts go through the lever primitive (if enabled), time-outs straight to retract.
+        success_target = "lever" if lever_enabled else "retract"
         self.primitives = {
             "reset": reset_primitive,
             "insert": insert_primitive,
@@ -476,7 +644,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             insert_success_transitions.append(
                 OnTargetPoseReached(
                     source="insert",
-                    target="retract",
+                    target=success_target,
                     axes=["z"],
                     tolerance=float(self.seated_depth_tolerance_m),
                     additional_reward=1.0,
@@ -486,34 +654,45 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
         if self.success_classifier_path:
             classifier = RewardClassifierTransition(
                 source="insert",
-                target="retract",
+                target=success_target,
                 pretrained_path=self.success_classifier_path,
                 threshold=float(self.success_classifier_threshold),
                 additional_reward=1.0,
                 device=policy_device,
             )
-            if self.success_min_depth_m is None or self.use_hole_frame:
+            # Insert is anchored at the start pose, so its pose channels are relative to it.
+            pose_gates = [] if self.use_hole_frame else [
+                (axis, operator, float(value))
+                for axis, operator, value in (
+                    ("z", "ge", self.success_min_depth_m),
+                    ("z", "le", self.success_max_depth_m),
+                )
+                if value is not None
+            ]
+            if not pose_gates:
                 insert_success_transitions.append(classifier)
             else:
-                # Insert is anchored at the start pose, so its pose channels are relative to it.
-                min_depth = OnObservationThreshold(
-                    source="insert",
-                    target="retract",
-                    obs_key=f"{DEFAULT_ROBOT_NAME}.z.ee_pos",
-                    threshold=float(self.success_min_depth_m),
-                    operator="ge",
-                )
+                gate_conditions = [
+                    OnObservationThreshold(
+                        source="insert",
+                        target=success_target,
+                        obs_key=f"{DEFAULT_ROBOT_NAME}.{axis}.ee_pos",
+                        threshold=value,
+                        operator=operator,
+                    )
+                    for axis, operator, value in pose_gates
+                ]
                 insert_success_transitions.append(
                     AllOf(
                         source="insert",
-                        target="retract",
-                        conditions=[min_depth, classifier],
+                        target=success_target,
+                        conditions=[*gate_conditions, classifier],
                         additional_reward=1.0,
-                        reason="classifier_and_depth",
+                        reason="classifier_and_pose",
                     )
                 )
         insert_success_transitions += [
-            OnSuccess(source="insert", target="retract", additional_reward=1.0),
+            OnSuccess(source="insert", target=success_target, additional_reward=1.0),
             OnTimeLimit(
                 source="insert",
                 target="retract",
@@ -526,6 +705,77 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
         if has_start_move:
             self.primitives["approach"] = approach_primitive
         abort_sources = ("approach", "insert", "retract") if has_start_move else ("insert", "retract")
+        lever_transitions = []
+        if lever_enabled:
+            axis_index = {"rx": 3, "ry": 4, "rz": 5}[self.lever_axis]
+            lever_delta = [0.0] * 6
+            lever_delta[axis_index] = float(np.radians(self.lever_angle_deg))
+            # Anchored at the insert origin so the interpolated Euler angles stay near zero (no +-pi wrap).
+            # An "ee" delta keeps the TCP position, i.e. the rotation pivots about the tool tip.
+            self.primitives["lever"] = RandomizedOpenLoopTargetPrimitiveConfig(
+                task_frame=TaskFrame(
+                    target=[0.0] * 6,
+                    space=ControlSpace.TASK,
+                    control_mode=[ControlMode.POS] * 6,
+                    policy_mode=[None] * 6,
+                    controller_overrides=_compliant_overrides(self.teleop_wrench_limits),
+                    origin=list(insert_origin),
+                ),
+                trajectory=OpenLoopTrajectorySpec(delta=lever_delta, frame="ee", duration_s=float(self.lever_duration_s)),
+                origin_runtime_key=MEASURED_START_POSE_KEY if measure_clamp else None,
+                processor=_processor(self.fps, holding_gripper, self.foot_switch_event, crop_params_dict=crop),
+                notes="Scripted rotation about the tool tip after a successful insert (e.g. levering the latch).",
+            )
+            abort_sources = (*abort_sources, "lever")
+            lever_transitions = [OnSuccess(source="lever", target="retract", success_key="primitive_complete")]
+        clamp_transitions = []
+        after_retract = "approach" if has_start_move else "reset"
+        if measure_clamp:
+            from experiments.envs import clamp_pose
+
+            # Scan pose as the frame origin: the move is a small relative rotation, no Euler wrap.
+            scan_origin = clamp_pose.euler_pose_from_matrix(
+                clamp_pose.matrix_from_rotvec_pose(clamp_calibration["scan_tcp_pose_rotvec"])
+            )
+            self.primitives["scan"] = OpenLoopTrajectoryPrimitiveConfig(
+                task_frame=TaskFrame(
+                    target=[0.0] * 6,
+                    space=ControlSpace.TASK,
+                    control_mode=[ControlMode.POS] * 6,
+                    policy_mode=[None] * 6,
+                    controller_overrides=_compliant_overrides(self.teleop_wrench_limits),
+                    origin=scan_origin,
+                ),
+                trajectory=OpenLoopTrajectorySpec(target=[0.0] * 6, frame="task", duration_s=float(self.scan_move_duration_s)),
+                processor=_processor(self.fps, holding_gripper, self.foot_switch_event, crop_params_dict=crop),
+                notes="Scripted move to the pose the D405 sees the clamp from.",
+            )
+            self.primitives["measure"] = MeasureClampStartPrimitiveConfig(
+                task_frame=TaskFrame(
+                    target=[0.0] * 6,
+                    space=ControlSpace.TASK,
+                    control_mode=[ControlMode.POS] * 6,
+                    policy_mode=[None] * 6,
+                    controller_overrides=_compliant_overrides(self.teleop_wrench_limits),
+                    origin=scan_origin,
+                ),
+                calibration_path=str(self.clamp_start_calibration),
+                robot_ip=self.robot_ip,
+                hand_eye_path=self.clamp_hand_eye_path,
+                handover_camera_names=["wrist"] if wrist_policy_camera else [],
+                processor=_processor(self.fps, holding_gripper, self.foot_switch_event, crop_params_dict=crop),
+                notes="Measures the clamp and stores the start pose in front of the latch.",
+            )
+            abort_sources = ("scan", "measure", *abort_sources)
+            clamp_transitions = [
+                OnSuccess(source="scan", target="measure", success_key="primitive_complete"),
+                OnSuccess(source="measure", target="approach", success_key="primitive_complete"),
+                # Measurement failed: back to the operator.
+                OnTimeLimit(source="measure", target="reset", max_steps=1, reason="clamp_not_found"),
+            ]
+            entry = "scan"
+            if self.rescan_every_episode:
+                after_retract = "scan"
         # Abort edges come first so "r" always wins over the regular edges.
         self.transitions = [
             *(
@@ -538,12 +788,19 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
                 if has_start_move
                 else []
             ),
+            *clamp_transitions,
             *insert_success_transitions,
+            *lever_transitions,
             # With a start move, episodes repeat without the operator.
-            OnSuccess(source="retract", target="approach" if has_start_move else "reset", success_key="primitive_complete"),
+            OnSuccess(source="retract", target=after_retract, success_key="primitive_complete"),
         ]
 
         super().__post_init__()
 
 
-__all__ = ["RandomizedOpenLoopTargetPrimitiveConfig", "UR5ePegInsertionEnvConfig"]
+__all__ = [
+    "MeasureClampStartPrimitiveConfig",
+    "RandomizedOpenLoopTargetPrimitiveConfig",
+    "RuntimeOriginMoveDeltaPrimitiveConfig",
+    "UR5ePegInsertionEnvConfig",
+]
