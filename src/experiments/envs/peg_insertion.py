@@ -216,6 +216,9 @@ class MeasureClampStartPrimitiveConfig(ManipulationPrimitiveConfig):
     # Largest accepted distance between measured and calibrated start pose; guards against
     # a mismatched object or a bad registration.
     max_start_shift_m: float = 0.05
+    # Largest accepted rotation between measured and calibrated clamp after resolving the
+    # 180 deg symmetry about the clamp z axis; the clamp only slides along the rail.
+    max_rotation_deg: float = 15.0
 
     def make(self, robot_dict, teleop_dict, cameras, device: str = "cpu"):
         env, env_processor, action_processor = super().make(robot_dict, teleop_dict, cameras, device)
@@ -246,6 +249,14 @@ class MeasureClampStartPrimitiveConfig(ManipulationPrimitiveConfig):
                 finally:
                     for camera in handover:
                         camera.connect()
+        base_object, flipped, rotation_deg = clamp_pose.resolve_z_flip(
+            base_object, clamp_pose.calibrated_object_pose(calibration)
+        )
+        if flipped:
+            logging.info("Clamp pose was turned 180 deg about its z axis (symmetric mesh); flipped back.")
+        if rotation_deg > self.max_rotation_deg:
+            logging.error("Measured clamp rotated %.1f deg from the calibrated one; rejected.", rotation_deg)
+            return
         measured = clamp_pose.start_pose_from_object(base_object, calibration["start_in_object"])
         shift = float(np.linalg.norm(np.subtract(measured[:3], calibration["start_pose"][:3])))
         if shift > self.max_start_shift_m:
@@ -307,9 +318,11 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # not fit a d405 run (other image key): record new demos and train a new classifier.
     # With clamp_start_calibration the D405 is handed to the perception container during measure.
     policy_camera: str = "d455"
-    # Crop (top, left, height, width) of the D405 frame (848x480) before the 128x128 resize.
-    # None keeps the full frame (squeezed to a square).
-    wrist_camera_crop: list[int] | None = None
+    # Crop (top, left, height, width) of the D405 frame (848x480) before the 128x128 resize: tight
+    # around the screwdriver tip (~(437, 120); fixed in the image, it moves with the camera) and the
+    # clamp face beside it. Tied to the wrist mount of 2026-12-18; re-check it whenever the mount
+    # changes. None keeps the full frame (squeezed to a square).
+    wrist_camera_crop: list[int] | None = field(default_factory=lambda: [20, 345, 200, 200])
     # /dev/input/event<N> of the foot switch. None resolves it from foot_switch_by_id, since the
     # event number changes across reboots and replugging.
     foot_switch_event: int | None = None
@@ -343,12 +356,20 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     scan_move_duration_s: float = 4.0
     # hand_eye.json for the D405 (None: newest in ~/Documents/lerobot_ur/outputs/hand_eye).
     clamp_hand_eye_path: str | None = None
-    # Uniform offset of the start pose per episode, lateral to the tool axis.
-    start_xy_noise_m: float = 0.003
+    # Uniform offset of the start pose per episode, lateral to the tool axis. Large enough that
+    # the policy has to find the slot in the wrist image (see policy_pose_axes).
+    start_xy_noise_m: float = 0.006
+    # TCP pose channels in the insert policy state (twist and wrench are always in). Default "z"
+    # (depth) only: with x/y/rotation in the state the policy learns "go to the seated xy" from
+    # the numbers and ignores the wrist image, which breaks as soon as the clamp shifts.
+    # ["x", "y", "z", "rx", "ry", "rz"] gives the full 18-dim state of datasets and checkpoints
+    # recorded before 2026-12-18. Convert old 18-dim demos by keeping state indices 2 and 6-17.
+    policy_pose_axes: list[str] = field(default_factory=lambda: ["z"])
     start_move_duration_s: float = 4.0
     # Reward classifier checkpoint (train_reward_classifier.py) used as success detector in insert.
     # Use an image-only classifier: one trained with --use-state learns the seated xy position and
-    # goes blind when the clamp shifts. Validated: outputs/reward_classifier/peg_c_img/checkpoints/003000.
+    # goes blind when the clamp shifts. Validated (D405, gw92_3 with end stop, 2026-12-18):
+    # outputs/reward_classifier/gw92_3_wrist_z/checkpoints/003000 at threshold 0.7.
     success_classifier_path: str | None = None
     success_classifier_threshold: float = 0.7
     # The classifier alone fires once the peg is in the slot (13-15 mm); success additionally needs
@@ -560,6 +581,15 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             start_noise = [float(self.start_xy_noise_m)] * 2 + [0.0] * 4
             start_duration_s = float(self.start_move_duration_s)
             has_start_move = self.start_pose is not None or measure_clamp
+
+        # Keep only the requested pose channels in the policy state, with their bounds.
+        pose_bounds = dict(zip(pose_axes, zip(pose_min, pose_max)))
+        unknown_pose_axes = set(self.policy_pose_axes) - set(pose_bounds)
+        if unknown_pose_axes:
+            raise ValueError(f"policy_pose_axes must be a subset of {list(pose_axes)}; got {sorted(unknown_pose_axes)}")
+        pose_axes = tuple(axis for axis in pose_axes if axis in self.policy_pose_axes)
+        pose_min = [pose_bounds[axis][0] for axis in pose_axes]
+        pose_max = [pose_bounds[axis][1] for axis in pose_axes]
 
         # Timed move to the per-episode start pose (randomized), from wherever reset or
         # retract ended. Press success in reset only once the peg is close to that pose.

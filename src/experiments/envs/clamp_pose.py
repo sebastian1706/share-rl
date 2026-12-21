@@ -123,7 +123,20 @@ def _compose(args: list[str], perception_dir: Path, timeout: float = 60.0) -> No
 
 
 def start_camera_service(perception_dir: Path, service: str = "camera", timeout_s: float = 20.0) -> None:
-    """Start the RealSense container and wait until it publishes aligned depth."""
+    """Start the RealSense container and wait until it publishes aligned depth.
+
+    The perception container (segmentation + FoundationPose) must already be running: it
+    loads its models once and is only fed frames by the camera container started here.
+    """
+    running = subprocess.run(
+        ["docker", "compose", "-f", str(perception_dir / "compose.yaml"), "ps", "--status", "running", "--services"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout.split()
+    if "perception" not in running:
+        raise RuntimeError(
+            f"perception container is not running; start it once and leave it up: "
+            f"cd {perception_dir} && docker compose up -d perception"
+        )
     _compose(["up", "-d", service], perception_dir)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -226,6 +239,28 @@ def load_calibration(path: str | Path) -> dict:
     payload = json.loads(Path(path).read_text())
     payload["start_in_object"] = np.array(payload["start_in_object"], dtype=float)
     return payload
+
+
+def calibrated_object_pose(calibration: dict) -> np.ndarray:
+    """Object pose in the base frame at calibration time."""
+    return matrix_from_euler_pose(calibration["start_pose"]) @ np.linalg.inv(calibration["start_in_object"])
+
+
+def resolve_z_flip(base_object: np.ndarray, reference: np.ndarray) -> tuple[np.ndarray, bool, float]:
+    """Pick between the pose and its 180 deg turn about the object z axis, closest to ``reference``.
+
+    The clamp mesh is symmetric under that turn apart from the latch, so FoundationPose may
+    return either; the clamp always sits the same way round on the rail. Returns the chosen
+    pose, whether it was flipped, and its remaining rotation to the reference in degrees.
+    """
+    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
+    candidates = [(base_object, False), (base_object @ flip, True)]
+
+    def angle_deg(pose: np.ndarray) -> float:
+        return float(np.degrees(Rotation.from_matrix(reference[:3, :3].T @ pose[:3, :3]).magnitude()))
+
+    pose, flipped = min(candidates, key=lambda candidate: angle_deg(candidate[0]))
+    return pose, flipped, angle_deg(pose)
 
 
 def start_pose_from_object(base_object: np.ndarray, start_in_object: np.ndarray) -> list[float]:
