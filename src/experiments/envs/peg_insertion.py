@@ -112,6 +112,7 @@ def _insert_sac_policy(
     pose_max: list[float],
     wrench_limits: list[float],
     max_speed_m_s: float,
+    max_lateral_speed_m_s: float | None,
     device: str,
     online_steps: int,
     online_buffer_capacity: int,
@@ -121,7 +122,10 @@ def _insert_sac_policy(
 
     Insert state = TCP pose channels (``pose_min``/``pose_max``), TCP twist (6), wrench (6);
     action = xyz TCP velocity in the insert task frame (3), the channels the SpaceMouse records.
+    Its range is +-max_lateral_speed_m_s for x/y and +-max_speed_m_s for z.
     """
+    lateral = max_speed_m_s if max_lateral_speed_m_s is None else max_lateral_speed_m_s
+    action_limit = [lateral, lateral, max_speed_m_s]
     twist_limit = [max_speed_m_s] * 3 + [0.2] * 3
     # Contact forces can exceed the soft wrench limits briefly.
     wrench_limit = [2.0 * v for v in wrench_limits]
@@ -146,7 +150,7 @@ def _insert_sac_policy(
                 "min": pose_min + [-v for v in twist_limit] + [-v for v in wrench_limit],
                 "max": pose_max + twist_limit + wrench_limit,
             },
-            ACTION: {"min": [-max_speed_m_s] * 3, "max": [max_speed_m_s] * 3},
+            ACTION: {"min": [-v for v in action_limit], "max": action_limit},
         },
     )
 
@@ -359,27 +363,28 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # Uniform offset of the start pose per episode, lateral to the tool axis. Large enough that
     # the policy has to find the slot in the wrist image (see policy_pose_axes).
     start_xy_noise_m: float = 0.006
-    # TCP pose channels in the insert policy state (twist and wrench are always in). Default "z"
-    # (depth) only: with x/y/rotation in the state the policy learns "go to the seated xy" from
-    # the numbers and ignores the wrist image, which breaks as soon as the clamp shifts.
-    # ["x", "y", "z", "rx", "ry", "rz"] gives the full 18-dim state of datasets and checkpoints
-    # recorded before 2026-12-18. Convert old 18-dim demos by keeping state indices 2 and 6-17.
-    policy_pose_axes: list[str] = field(default_factory=lambda: ["z"])
+    # TCP pose channels in the insert policy state (twist and wrench are always in). Default none:
+    # the state is twist (6) + wrench (6), so the policy works from the wrist image and contact
+    # force only. With x/y/rotation it learned "go to the seated xy" from the numbers and ignored
+    # the image; z (depth from the start pose) shifts with the start pose, measurement error,
+    # clamp play and rail torsion, so the seated depth varied between 1 and 15 mm.
+    # Older layouts: ["z"] = 13-dim state (2026-12-18 to 2026-12-21, convert by dropping index 0),
+    # ["x", "y", "z", "rx", "ry", "rz"] = 18-dim state (before 2026-12-18, keep indices 6-17).
+    policy_pose_axes: list[str] = field(default_factory=list)
     start_move_duration_s: float = 4.0
     # Reward classifier checkpoint (train_reward_classifier.py) used as success detector in insert.
     # Use an image-only classifier: one trained with --use-state learns the seated xy position and
-    # goes blind when the clamp shifts. Validated (D405, gw92_3 with end stop, 2026-12-18):
-    # outputs/reward_classifier/gw92_3_wrist_z/checkpoints/003000 at threshold 0.7.
+    # goes blind when the clamp shifts. Validated (D405, gw92_3 with end stop, 2026-12-21):
+    # outputs/reward_classifier/gw92_3_wrist_z3/checkpoints/003000 at threshold 0.8.
     success_classifier_path: str | None = None
     success_classifier_threshold: float = 0.7
-    # The classifier alone fires once the peg is in the slot (13-15 mm); success additionally needs
-    # this depth along the start pose's tool z (seated: 17-19 mm). The image rules out "deep but
-    # beside the latch", the depth rules out "in the slot but not seated". None disables the gate.
-    success_min_depth_m: float | None = 0.0165
-    # Optional upper depth gate (start-pose frame, m), combined with the classifier: a seated peg
-    # cannot go deeper than the slot bottom, so it rejects "deep beside the latch". Measured
-    # 2026-12-03 (gw92_3, clamp_start_calibration): seated 13.4-15.7 mm, beside the latch up to 19.6 mm.
-    success_max_depth_m: float | None = None
+    # Force gate combined with the classifier: success also needs the TCP force along the tool z
+    # at or below this value (N, negative = pushing into the slot). The classifier alone fires
+    # once the peg is in the slot but not yet seated; seated, the tip pushes against the slot
+    # bottom at the insert force limit. Unlike a depth gate it does not depend on where the clamp
+    # sits, so play and rail torsion do not shift it. Measured 2026-12-21 (gw92_3, D405): seated
+    # -13 to -18 N, free in the slot or beside the latch about 0 N. None disables the gate.
+    success_max_force_z_n: float | None = -10.0
 
     # Mode A. Stale: measured with the previous clamp, re-measure before use_hole_frame=True.
     # Measured 2026-11-02 15:50 with share-design-constraints after the clamp moved
@@ -422,6 +427,11 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # with this range: at 0.05 m/s it was ~0.02 m/s, 5x the demo actions (99% below 0.018 m/s in
     # peg_insertion_c), so rollouts drifted randomly. "cuda" falls back to "cpu" without a GPU.
     policy_max_speed_m_s: float = 0.02
+    # Lower cap for the lateral (x/y) policy speed; None uses policy_max_speed_m_s. The demos
+    # correct sideways slowly, so a smaller range keeps early random lateral moves from losing
+    # the slot and makes the demo corrections a larger share of the range. Only the policy
+    # output is capped; SpaceMouse interventions keep their full speed.
+    policy_max_lateral_speed_m_s: float | None = 0.01
     policy_device: str = "cuda"
     policy_online_steps: int = 100_000
     # Replay buffers keep 128x128 images as float32 (~0.2 MB per online and ~0.4 MB per offline
@@ -525,6 +535,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
         policy_kwargs = dict(
             wrench_limits=self.insert_wrench_limits,
             max_speed_m_s=self.policy_max_speed_m_s,
+            max_lateral_speed_m_s=self.policy_max_lateral_speed_m_s,
             device=policy_device,
             online_steps=self.policy_online_steps,
             online_buffer_capacity=online_capacity,
@@ -690,35 +701,23 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
                 additional_reward=1.0,
                 device=policy_device,
             )
-            # Insert is anchored at the start pose, so its pose channels are relative to it.
-            pose_gates = [] if self.use_hole_frame else [
-                (axis, operator, float(value))
-                for axis, operator, value in (
-                    ("z", "ge", self.success_min_depth_m),
-                    ("z", "le", self.success_max_depth_m),
-                )
-                if value is not None
-            ]
-            if not pose_gates:
+            if self.success_max_force_z_n is None:
                 insert_success_transitions.append(classifier)
             else:
-                gate_conditions = [
-                    OnObservationThreshold(
-                        source="insert",
-                        target=success_target,
-                        obs_key=f"{DEFAULT_ROBOT_NAME}.{axis}.ee_pos",
-                        threshold=value,
-                        operator=operator,
-                    )
-                    for axis, operator, value in pose_gates
-                ]
+                force_gate = OnObservationThreshold(
+                    source="insert",
+                    target=success_target,
+                    obs_key=f"{DEFAULT_ROBOT_NAME}.z.ee_wrench",
+                    threshold=float(self.success_max_force_z_n),
+                    operator="le",
+                )
                 insert_success_transitions.append(
                     AllOf(
                         source="insert",
                         target=success_target,
-                        conditions=[*gate_conditions, classifier],
+                        conditions=[force_gate, classifier],
                         additional_reward=1.0,
-                        reason="classifier_and_pose",
+                        reason="classifier_and_force",
                     )
                 )
         insert_success_transitions += [

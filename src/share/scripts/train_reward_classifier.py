@@ -8,6 +8,20 @@ level (stratified by success). The last ``--positive-tail`` frames of every
 successful episode are relabeled as positive, and class imbalance is handled
 with a WeightedRandomSampler.
 
+``--extra-roots`` adds more datasets labeled the same way as ``--dataset-root`` (e.g. rollouts
+whose success labels were checked). ``--negative-roots`` adds rollout datasets as hard negatives only: every frame of their
+episodes without reward, and the frames of rewarded episodes before the last
+``--negative-skip-tail`` frames. Their success labels come from the classifier itself,
+so none of their frames is used as a positive.
+
+``--seated-force-z`` extends the positives of successful episodes backwards over the frames at
+their end where the tool-z force (state entry ``--force-z-index``, default the Fz of a state
+that ends with the 6 wrench values) is at or below that value, up to ``--seated-max-tail``
+frames. Operators often hold the seated peg for several steps before pressing success; with a
+plain ``--positive-tail`` those identical seated frames would be labeled negative. Frames of
+episodes without reward that meet the same force condition are left out: their label is
+unknown (e.g. a seated peg the old depth gate rejected).
+
 Example:
     python src/share/scripts/train_reward_classifier.py \
         --dataset-root /media/internal/nvme/shared_data/hoermann/insertion/e2e/RightTTL_090726/run/learner-2026-07-09-21-11-33/insert/dataset \
@@ -21,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, WeightedRandomSampler
 
 from lerobot.configs.types import FeatureType
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -70,6 +84,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Training-only augmentation: shift images randomly by up to this many pixels (0 = off).",
     )
+    parser.add_argument(
+        "--extra-roots",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Extra datasets labeled like --dataset-root (last --positive-tail frames of rewarded episodes "
+        "positive); use only rollouts whose rewards were checked.",
+    )
+    parser.add_argument(
+        "--negative-roots",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Extra rollout datasets (same cameras) used only as negatives: all frames of episodes "
+        "without reward, and frames of rewarded episodes before their last --negative-skip-tail frames.",
+    )
+    parser.add_argument(
+        "--negative-skip-tail",
+        type=int,
+        default=5,
+        help="Frames at the end of rewarded --negative-roots episodes left out (their label is unknown).",
+    )
+    parser.add_argument(
+        "--seated-force-z",
+        type=float,
+        default=None,
+        help="Also label positive the contiguous frames at the end of successful episodes whose "
+        "tool-z force is at or below this value (N, e.g. -10). Off by default.",
+    )
+    parser.add_argument(
+        "--force-z-index",
+        type=int,
+        default=-4,
+        help="State index of the tool-z force for --seated-force-z (-4: state ends with Fx Fy Fz Mx My Mz).",
+    )
+    parser.add_argument("--seated-max-tail", type=int, default=20, help="Cap on the frames --seated-force-z adds.")
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--eval-freq", type=int, default=500)
@@ -80,15 +130,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def compute_relabeled_labels(dataset: LeRobotDataset, positive_tail: int) -> tuple[np.ndarray, dict[int, list[int]], set[int]]:
+def compute_relabeled_labels(
+    dataset: LeRobotDataset,
+    positive_tail: int,
+    seated_force_z: float | None = None,
+    force_z_index: int = -4,
+    seated_max_tail: int = 20,
+) -> tuple[np.ndarray, dict[int, list[int]], set[int]]:
     """Return per-frame labels with the last `positive_tail` frames of successful episodes set to 1.
 
+    With ``seated_force_z`` the positives also cover the contiguous end frames whose state
+    entry ``force_z_index`` is at or below it (at most ``seated_max_tail`` frames).
     Also returns the frame indices of each episode (in dataset order) and the set of
     successful episode indices.
     """
-    table = dataset.hf_dataset.select_columns(["episode_index", REWARD]).with_format("numpy")
+    columns = ["episode_index", REWARD] + ([OBS_STATE] if seated_force_z is not None else [])
+    table = dataset.hf_dataset.select_columns(columns).with_format("numpy")
     episode_indices = np.asarray(table["episode_index"]).reshape(-1)
     rewards = np.asarray(table[REWARD]).reshape(-1)
+    force_z = np.stack(table[OBS_STATE])[:, force_z_index] if seated_force_z is not None else None
 
     labels = np.zeros(len(rewards), dtype=np.float32)
     episode_frames: dict[int, list[int]] = {}
@@ -100,6 +160,11 @@ def compute_relabeled_labels(dataset: LeRobotDataset, positive_tail: int) -> tup
         if rewards[frames[-1]] > 0:
             successful_episodes.add(episode_index)
             labels[frames[-positive_tail:]] = 1.0
+            if force_z is not None:
+                for idx in reversed(frames[-seated_max_tail:]):
+                    if force_z[idx] > seated_force_z:
+                        break
+                    labels[idx] = 1.0
 
     return labels, episode_frames, successful_episodes
 
@@ -128,10 +193,12 @@ def split_episodes(
 class RelabeledSubset(Dataset):
     """Subset of a LeRobotDataset with `next.reward` replaced by relabeled classifier targets."""
 
-    def __init__(self, dataset: LeRobotDataset, indices: list[int], labels: np.ndarray):
+    def __init__(self, dataset: LeRobotDataset, indices: list[int], labels: np.ndarray, keep_state: bool = True):
         self.dataset = dataset
         self.indices = indices
         self.labels = labels
+        # Image-only classifiers drop the state, so datasets with different state layouts mix.
+        self.keep_state = keep_state
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -139,12 +206,66 @@ class RelabeledSubset(Dataset):
     def __getitem__(self, i: int) -> dict:
         idx = self.indices[i]
         item = self.dataset[idx]
+        # Only the model inputs and the label, so subsets of different datasets can be batched.
+        item = {
+            key: value
+            for key, value in item.items()
+            if key.startswith(OBS_IMAGE) or (self.keep_state and key == OBS_STATE)
+        }
         item[REWARD] = torch.tensor(self.labels[idx], dtype=torch.float32)
         return item
 
+    def subset_labels(self) -> np.ndarray:
+        return self.labels[self.indices]
 
-def make_train_loader(subset: RelabeledSubset, batch_size: int, num_workers: int, seed: int) -> DataLoader:
-    subset_labels = subset.labels[subset.indices]
+
+def drop_seated_failures(
+    dataset: LeRobotDataset,
+    episode_frames: dict[int, list[int]],
+    successful_episodes: set[int],
+    seated_force_z: float | None = None,
+    force_z_index: int = -4,
+    seated_max_tail: int = 20,
+) -> dict[int, list[int]]:
+    """Remove frames of episodes without reward whose tool-z force says "seated" (label unknown)."""
+    if seated_force_z is None:
+        return episode_frames
+    force_z = np.stack(dataset.hf_dataset.select_columns([OBS_STATE]).with_format("numpy")[OBS_STATE])[:, force_z_index]
+    kept = {}
+    for episode_index, frames in episode_frames.items():
+        if episode_index not in successful_episodes:
+            frames = [idx for idx in frames if force_z[idx] > seated_force_z]
+        if frames:
+            kept[episode_index] = frames
+    return kept
+
+
+def negative_frames(dataset: LeRobotDataset, skip_tail: int, **seated_kwargs) -> dict[int, list[int]]:
+    """Frames of a rollout dataset that are safe negatives, grouped by episode.
+
+    All frames of episodes without reward, and the frames of rewarded episodes before their
+    last ``skip_tail`` frames and outside their seated end (``seated_kwargs`` as in
+    ``compute_relabeled_labels``).
+    """
+    seated, episode_frames, rewarded_episodes = compute_relabeled_labels(dataset, positive_tail=1, **seated_kwargs)
+    episode_frames = drop_seated_failures(dataset, episode_frames, rewarded_episodes, **seated_kwargs)
+    table = dataset.hf_dataset.select_columns([REWARD]).with_format("numpy")
+    rewards = np.asarray(table[REWARD]).reshape(-1)
+    negatives: dict[int, list[int]] = {}
+    for episode_index, frames in episode_frames.items():
+        rewarded = episode_index in rewarded_episodes or rewards[frames].sum() > 0
+        keep = [idx for idx in frames[: max(len(frames) - skip_tail, 0)] if not seated[idx]] if rewarded else frames
+        if keep:
+            negatives[episode_index] = keep
+    return negatives
+
+
+def make_train_loader(
+    subset: RelabeledSubset | list[RelabeledSubset], batch_size: int, num_workers: int, seed: int
+) -> DataLoader:
+    subsets = subset if isinstance(subset, list) else [subset]
+    subset = ConcatDataset(subsets) if len(subsets) > 1 else subsets[0]
+    subset_labels = np.concatenate([part.subset_labels() for part in subsets])
     num_pos = int(subset_labels.sum())
     num_neg = len(subset_labels) - num_pos
     if num_pos == 0 or num_neg == 0:
@@ -244,7 +365,11 @@ def run_training(args: argparse.Namespace) -> dict:
     device = get_safe_torch_device(args.device, log=True)
 
     dataset = LeRobotDataset(repo_id=args.repo_id, root=str(args.dataset_root))
-    labels, episode_frames, successful_episodes = compute_relabeled_labels(dataset, args.positive_tail)
+    seated_kwargs = dict(
+        seated_force_z=args.seated_force_z, force_z_index=args.force_z_index, seated_max_tail=args.seated_max_tail
+    )
+    labels, episode_frames, successful_episodes = compute_relabeled_labels(dataset, args.positive_tail, **seated_kwargs)
+    episode_frames = drop_seated_failures(dataset, episode_frames, successful_episodes, **seated_kwargs)
     excluded = set(args.exclude_episodes or [])
     unknown = excluded - set(episode_frames)
     if unknown:
@@ -270,7 +395,49 @@ def run_training(args: argparse.Namespace) -> dict:
         int(labels[test_frames].sum()),
     )
 
-    num_cameras = sum(1 for key in dataset.meta.features if key.startswith(OBS_IMAGE))
+    image_features = sorted(key for key in dataset.meta.features if key.startswith(OBS_IMAGE))
+    train_subsets = [RelabeledSubset(dataset, train_frames, labels, keep_state=args.use_state)]
+    test_subsets = [RelabeledSubset(dataset, test_frames, labels, keep_state=args.use_state)]
+    for extra_root in args.extra_roots:
+        extra_dataset = LeRobotDataset(repo_id=args.repo_id, root=str(extra_root))
+        extra_images = sorted(key for key in extra_dataset.meta.features if key.startswith(OBS_IMAGE))
+        if extra_images != image_features:
+            raise ValueError(f"{extra_root} has cameras {extra_images}, expected {image_features}.")
+        extra_labels, extra_frames, extra_successes = compute_relabeled_labels(
+            extra_dataset, args.positive_tail, **seated_kwargs
+        )
+        extra_frames = drop_seated_failures(extra_dataset, extra_frames, extra_successes, **seated_kwargs)
+        extra_train, extra_test = split_episodes(extra_frames, extra_successes, args.test_ratio, args.seed)
+        train_subsets.append(RelabeledSubset(extra_dataset, extra_train, extra_labels, keep_state=args.use_state))
+        test_subsets.append(RelabeledSubset(extra_dataset, extra_test, extra_labels, keep_state=args.use_state))
+        logging.info(
+            "Extra %s: %d episodes (%d successful), %d train / %d test frames, %d positive",
+            extra_root,
+            len(extra_frames),
+            len(extra_successes),
+            len(extra_train),
+            len(extra_test),
+            int(extra_labels.sum()),
+        )
+    for negative_root in args.negative_roots:
+        negative_dataset = LeRobotDataset(repo_id=args.repo_id, root=str(negative_root))
+        negative_images = sorted(key for key in negative_dataset.meta.features if key.startswith(OBS_IMAGE))
+        if negative_images != image_features:
+            raise ValueError(f"{negative_root} has cameras {negative_images}, expected {image_features}.")
+        negatives = negative_frames(negative_dataset, args.negative_skip_tail, **seated_kwargs)
+        negative_train, negative_test = split_episodes(negatives, set(), args.test_ratio, args.seed)
+        negative_labels = np.zeros(len(negative_dataset), dtype=np.float32)
+        train_subsets.append(RelabeledSubset(negative_dataset, negative_train, negative_labels, keep_state=args.use_state))
+        test_subsets.append(RelabeledSubset(negative_dataset, negative_test, negative_labels, keep_state=args.use_state))
+        logging.info(
+            "Negatives from %s: %d episodes, %d train / %d test frames",
+            negative_root,
+            len(negatives),
+            len(negative_train),
+            len(negative_test),
+        )
+
+    num_cameras = len(image_features)
     config_cls = StateRewardClassifierConfig if args.use_state else RewardClassifierConfig
     cfg = config_cls(model_name=args.model_name, device=str(device), num_cameras=num_cameras)
     # make_policy() in lerobot 0.5.1 passes dataset_stats/dataset_meta kwargs that
@@ -283,11 +450,9 @@ def run_training(args: argparse.Namespace) -> dict:
     image_keys = [key for key in cfg.input_features if key.startswith(OBS_IMAGE)]
     preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=dataset.meta.stats)
 
-    train_loader = make_train_loader(
-        RelabeledSubset(dataset, train_frames, labels), args.batch_size, args.num_workers, args.seed
-    )
+    train_loader = make_train_loader(train_subsets, args.batch_size, args.num_workers, args.seed)
     test_loader = DataLoader(
-        RelabeledSubset(dataset, test_frames, labels),
+        ConcatDataset(test_subsets),
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
