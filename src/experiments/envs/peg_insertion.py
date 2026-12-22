@@ -43,6 +43,7 @@ from share.envs.manipulation_primitive_net.transitions import (
     AllOf,
     OnEvent,
     OnObservationThreshold,
+    OnRobotSettled,
     OnSuccess,
     OnTargetPoseReached,
     OnTimeLimit,
@@ -217,9 +218,6 @@ class MeasureClampStartPrimitiveConfig(ManipulationPrimitiveConfig):
     # share-rl cameras that are the perception camera too (the D405 as policy camera): they are
     # closed while the perception container's camera service runs, then reopened.
     handover_camera_names: list[str] = field(default_factory=list)
-    # Largest accepted distance between measured and calibrated start pose; guards against
-    # a mismatched object or a bad registration.
-    max_start_shift_m: float = 0.05
     # Largest accepted rotation between measured and calibrated clamp after resolving the
     # 180 deg symmetry about the clamp z axis; the clamp only slides along the rail.
     max_rotation_deg: float = 15.0
@@ -262,10 +260,8 @@ class MeasureClampStartPrimitiveConfig(ManipulationPrimitiveConfig):
             logging.error("Measured clamp rotated %.1f deg from the calibrated one; rejected.", rotation_deg)
             return
         measured = clamp_pose.start_pose_from_object(base_object, calibration["start_in_object"])
+        # The clamp may sit anywhere on the rail, so the distance to the calibrated start is only logged.
         shift = float(np.linalg.norm(np.subtract(measured[:3], calibration["start_pose"][:3])))
-        if shift > self.max_start_shift_m:
-            logging.error("Measured start pose %.0f mm from the calibrated one; rejected.", 1e3 * shift)
-            return
         logging.info("Measured start pose %s (%.1f mm from calibration)", [round(v, 4) for v in measured], 1e3 * shift)
         env.set_runtime_value(MEASURED_START_POSE_KEY, measured)
         env._primitive_complete = True
@@ -327,6 +323,10 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # clamp face beside it. Tied to the wrist mount of 2026-12-18; re-check it whenever the mount
     # changes. None keeps the full frame (squeezed to a square).
     wrist_camera_crop: list[int] | None = field(default_factory=lambda: [20, 345, 200, 200])
+    # D405 color rate at 848x480. 30 needs USB 3; over USB 2 only 10 (or 5) works at this resolution.
+    # At 10 the control loop (fps=10) waits for each new frame, so steps follow the camera clock.
+    # The image itself is the same, so demos and classifiers recorded at 30 still fit.
+    wrist_camera_fps: int = 30
     # /dev/input/event<N> of the foot switch. None resolves it from foot_switch_by_id, since the
     # event number changes across reboots and replugging.
     foot_switch_event: int | None = None
@@ -358,7 +358,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # Measure the clamp again after every retract (otherwise only after the reset primitive).
     rescan_every_episode: bool = False
     scan_move_duration_s: float = 4.0
-    # hand_eye.json for the D405 (None: newest in ~/Documents/lerobot_ur/outputs/hand_eye).
+    # hand_eye.json for the D405 (None: newest in ~/Projects/lerobot_ur/outputs/hand_eye).
     clamp_hand_eye_path: str | None = None
     # Uniform offset of the start pose per episode, lateral to the tool axis. Large enough that
     # the policy has to find the slot in the wrist image (see policy_pose_axes).
@@ -372,6 +372,13 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
     # ["x", "y", "z", "rx", "ry", "rz"] = 18-dim state (before 2026-12-18, keep indices 6-17).
     policy_pose_axes: list[str] = field(default_factory=list)
     start_move_duration_s: float = 4.0
+    # Insert starts only once the timed approach is done AND the TCP has settled below these
+    # speeds (or after the timeout). The compliant arm lags long moves: after the scan pose
+    # insert started at 40-60 mm/s and 0.35 rad/s (training starts: 4-10 mm/s, <0.05 rad/s),
+    # with a blurred image, and the first episode after every measurement failed (2026-12-22).
+    approach_settle_max_linear_speed_m_s: float = 0.01
+    approach_settle_max_angular_speed_rad_s: float = 0.05
+    approach_settle_timeout_s: float = 3.0
     # Reward classifier checkpoint (train_reward_classifier.py) used as success detector in insert.
     # Use an image-only classifier: one trained with --use-state learns the seated xy position and
     # goes blind when the clamp shifts. Validated (D405, gw92_3 with end stop, 2026-12-21):
@@ -505,7 +512,10 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             # Same color profile as the perception container's D405 service.
             self.cameras = {
                 "wrist": RealSenseCameraConfig(
-                    serial_number_or_name=self.second_camera_serial_number, fps=30, width=848, height=480
+                    serial_number_or_name=self.second_camera_serial_number,
+                    fps=self.wrist_camera_fps,
+                    width=848,
+                    height=480,
                 ),
             }
         else:
@@ -805,6 +815,29 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
             entry = "scan"
             if self.rescan_every_episode:
                 after_retract = "scan"
+        # Wait for the arm to settle after the timed approach, then insert anyway after the timeout.
+        approach_transitions = [
+            AllOf(
+                source="approach",
+                target="insert",
+                conditions=[
+                    OnSuccess(source="approach", target="insert", success_key="primitive_complete"),
+                    OnRobotSettled(
+                        source="approach",
+                        target="insert",
+                        max_linear_speed=float(self.approach_settle_max_linear_speed_m_s),
+                        max_angular_speed=float(self.approach_settle_max_angular_speed_rad_s),
+                    ),
+                ],
+                reason="approach_settled",
+            ),
+            OnTimeLimit(
+                source="approach",
+                target="insert",
+                max_steps=int((start_duration_s + self.approach_settle_timeout_s) * self.fps),
+                reason="approach_settle_timeout",
+            ),
+        ]
         # Abort edges come first so "r" always wins over the regular edges.
         self.transitions = [
             *(
@@ -812,11 +845,7 @@ class UR5ePegInsertionEnvConfig(ManipulationPrimitiveNetConfig):
                 for source in abort_sources
             ),
             OnSuccess(source="reset", target=entry),
-            *(
-                [OnSuccess(source="approach", target="insert", success_key="primitive_complete")]
-                if has_start_move
-                else []
-            ),
+            *(approach_transitions if has_start_move else []),
             *clamp_transitions,
             *insert_success_transitions,
             *lever_transitions,

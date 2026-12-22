@@ -208,6 +208,33 @@ def test_mp_net_step_applies_transition_outcome_and_switches_active_primitive():
     assert transition[TransitionKey.INFO]["transition_reason"] == "success"
 
 
+def test_mp_net_entry_hook_runs_once_across_transition_and_reset():
+    """Lifecycle: step() enters the target primitive; the following reset() must not enter it again."""
+    entries: list[str] = []
+    place = _primitive()
+    place.on_entry = lambda _env, _entry_context: entries.append("place")
+    pick_env = DummyEnv(obs={"obs": torch.tensor([1.0])})
+    place_env = DummyEnv(obs={"obs": torch.tensor([2.0])})
+    net = _make_net(
+        envs={"pick": pick_env, "place": place_env},
+        primitives={"pick": _primitive(), "place": place},
+        transitions={
+            "pick": [StaticTransition(source="pick", target="place", outcome=Outcome(terminated=True, reason="success"))]
+        },
+    )
+
+    net.step(torch.tensor([0.0]))
+    transition = net.reset()
+
+    assert entries == ["place"]
+    assert len(place_env.reset_calls) == 1
+    assert torch.equal(transition[TransitionKey.OBSERVATION]["obs"], torch.tensor([2.0]))
+
+    # A later reset() without a fired edge re-enters the active primitive as before.
+    net.reset()
+    assert entries == ["place", "place"]
+
+
 def test_mp_net_step_records_teleop_action_during_intervention():
     """Action recording: teleop overrides should be stored instead of the policy placeholder action."""
     teleop_action = torch.tensor([0.4, -0.2], dtype=torch.float32)

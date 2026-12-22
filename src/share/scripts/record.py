@@ -177,7 +177,12 @@ def record_loop(
             truncated or
             has_event(info, TeleopEvents.RERECORD_EPISODE)
         ):
-            mp_net.stop()
+            # Hold the robot only while an episode gets saved. After an edge out of a primitive
+            # without a dataset (scripted moves), the next primitive is already entered and the
+            # loop goes on at once; stopping there froze a compliant arm short of its target.
+            transition_fired = info.get("transition_to") not in (None, info.get("transition_from"))
+            if dataset is not None or not transition_fired:
+                mp_net.stop()
             return info
 
         # (7) Handle frequency

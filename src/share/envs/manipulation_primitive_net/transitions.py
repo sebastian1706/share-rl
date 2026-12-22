@@ -284,6 +284,30 @@ class AllOf(Transition):
         )
 
 
+@Transition.register_subclass("on_robot_settled")
+@dataclass
+class OnRobotSettled(Transition):
+    """Fire once the TCP twist (``{robot}.{axis}.ee_vel``) is below both speed limits.
+
+    Compliant controllers lag behind scripted trajectories, so a timed move can be
+    "complete" while the arm still moves; combine with ``primitive_complete`` via ``AllOf``.
+    """
+    robot_name: str = DEFAULT_ROBOT_NAME
+    max_linear_speed: float = 0.01
+    max_angular_speed: float = 0.05
+
+    def evaluate(self, obs: dict[str, Any], info: dict[str, Any]) -> Outcome:
+        twist = [to_scalar(obs[f"{self.robot_name}.{axis}.ee_vel"]) for axis in TASK_FRAME_AXIS_NAMES]
+        linear_speed = math.sqrt(sum(v * v for v in twist[:3]))
+        angular_speed = math.sqrt(sum(v * v for v in twist[3:]))
+        fired = linear_speed <= self.max_linear_speed and angular_speed <= self.max_angular_speed
+        return Outcome(
+            terminated=fired,
+            reward=self.additional_reward if fired else 0.0,
+            reason="robot_settled" if fired and self.reason is None else self.reason if fired else None,
+        )
+
+
 @Transition.register_subclass("record_world_pose")
 @dataclass
 class RecordWorldPoseTransition(Transition):

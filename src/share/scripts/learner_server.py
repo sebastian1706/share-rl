@@ -612,6 +612,32 @@ def process_transitions(
                 offline_replay_buffer.add(**payload)
 
 
+_DATASET_STAGING_SUFFIX = ".saving"
+_DATASET_PREVIOUS_SUFFIX = ".previous"
+
+
+def _swap_in_dataset(staging_dir: Path, dataset_dir: Path) -> None:
+    """Replace ``dataset_dir`` with the fully written ``staging_dir`` (two renames)."""
+    previous_dir = dataset_dir.with_name(f"{dataset_dir.name}{_DATASET_PREVIOUS_SUFFIX}")
+    if previous_dir.exists():
+        shutil.rmtree(previous_dir)
+    if dataset_dir.exists():
+        dataset_dir.rename(previous_dir)
+    staging_dir.rename(dataset_dir)
+    if previous_dir.exists():
+        shutil.rmtree(previous_dir)
+
+
+def _online_dataset_root(cfg: MPNetTrainRLServerPipelineConfig, primitive_id: str) -> Path:
+    """Path of the saved online replay dataset, restoring it if a save stopped mid-swap."""
+    dataset_root = Path(cfg.output_dir) / primitive_id / "dataset"
+    previous_root = dataset_root.with_name(f"{dataset_root.name}{_DATASET_PREVIOUS_SUFFIX}")
+    if not dataset_root.exists() and previous_root.exists():
+        logging.warning("[LEARNER] Restoring online replay dataset from interrupted save: %s", previous_root)
+        previous_root.rename(dataset_root)
+    return dataset_root
+
+
 def initialize_replay_buffers(
     *,
     cfg: MPNetTrainRLServerPipelineConfig,
@@ -621,7 +647,7 @@ def initialize_replay_buffers(
 ) -> dict[str, ReplayBuffer]:
     replay_buffers: dict[str, ReplayBuffer] = {}
     for primitive_id, policy in policies.items():
-        dataset_root = Path(cfg.output_dir) / primitive_id / "dataset"
+        dataset_root = _online_dataset_root(cfg, primitive_id)
         if cfg.resume and dataset_root.exists():
             repo_id = _dataset_repo_id(cfg=cfg, primitive_id=primitive_id)
             logging.info("[LEARNER] Loading online replay for primitive '%s' from %s", primitive_id, dataset_root)
@@ -724,7 +750,7 @@ def initialize_offline_replay_buffers(
                     legacy_offline_root,
                 )
 
-            online_dataset_root = Path(cfg.output_dir) / primitive_id / "dataset"
+            online_dataset_root = _online_dataset_root(cfg, primitive_id)
             if online_dataset_root.exists():
                 repo_id = _dataset_repo_id(cfg=cfg, primitive_id=primitive_id)
                 logging.info(
@@ -1014,19 +1040,22 @@ def save_training_checkpoint(
     update_last_checkpoint(checkpoint_dir)
 
     dataset_dir = primitive_output_dir / "dataset"
-    if dataset_dir.exists():
-        shutil.rmtree(dataset_dir)
-
     repo_id = _dataset_repo_id(cfg=cfg, primitive_id=primitive_id)
 
     if len(replay_buffer) > 0:
+        # Write next to the old dataset and swap only once complete: a save interrupted by a
+        # second Ctrl+C used to leave a truncated dataset after the old one was already deleted.
+        staging_dir = dataset_dir.with_name(f"{dataset_dir.name}{_DATASET_STAGING_SUFFIX}")
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
         _save_replay_buffer_to_lerobot_dataset(
             replay_buffer,
             repo_id=repo_id,
             fps=fps,
-            root=str(dataset_dir),
+            root=str(staging_dir),
             task_name=primitive_id,
         )
+        _swap_in_dataset(staging_dir, dataset_dir)
     else:
         logging.info(
             "[LEARNER] Skipping online replay dataset save for primitive '%s' at step %s because the buffer is empty.",

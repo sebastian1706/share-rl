@@ -40,9 +40,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `wrist_camera_crop` defaults to `[20, 345, 200, 200]`, a crop tight around the screwdriver tip
   and the clamp face. It is tied to the wrist camera mount of 2026-12-18: re-check it when the
   mount changes.
+- `clamp_pose` looks for the object_perception_ros checkout (`PERCEPTION_DIR`) and the hand-eye
+  calibrations (`HAND_EYE_DIR`, `lerobot_ur/outputs/hand_eye`) under `~/Projects`. It falls back
+  to the previous `~/Documents` location when only that exists.
+- The measure primitive no longer rejects a start pose far from the calibrated one; the field
+  `max_start_shift_m` (default 5 cm) is removed. The clamp may sit anywhere on the rail, and the
+  distance is still logged. The rotation check (`max_rotation_deg`) stays.
+- `clamp_pose.measure_object_in_base` accepts a position spread up to 2 mm (`max_jitter_mm`,
+  was 1 mm); measurements with 1.2 mm spread were rejected although the pose was right.
 
 ### Added
 
+- `OnRobotSettled` transition: fires once the TCP twist is below a linear and angular speed limit.
+- Peg insertion: `approach` hands over to `insert` only once the timed move is complete and the TCP has
+  settled (`approach_settle_max_linear_speed_m_s=0.01`, `approach_settle_max_angular_speed_rad_s=0.05`),
+  or after `approach_settle_timeout_s=3.0`. After the long move from the scan pose the lagging compliant
+  arm entered insert at 40-60 mm/s and 0.35 rad/s, and the first episode after every measurement failed.
+- `wrist_camera_fps` (default 30): color rate of the D405 wrist camera at 848x480. Pass
+  `--env.wrist_camera_fps=10` when the D405 is on USB 2, where 30 fps is not available at this
+  resolution. The image is unchanged, so existing demos and reward classifiers still fit; the
+  10 Hz control loop then waits for each new frame.
 - Clamp measurement resolves the 180 deg symmetry of the clamp mesh about its z axis
   (`clamp_pose.resolve_z_flip`, `clamp_pose.calibrated_object_pose`). FoundationPose may return
   either orientation; the one closer to the calibrated pose is used.
@@ -61,6 +78,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `share-record` called `mp_net.stop()` after every transition. After a scripted move (approach,
+  measure) that reset the compliant controller's target to the current pose, so the arm stopped
+  short of the start pose and insert began off target (seen as an offset after measure). The
+  stop now only runs when an episode of the finished primitive is saved, as the safety hold
+  during saving intended; scripted edges continue like in the actor.
+- The learner deleted its online replay dataset (`<output_dir>/<primitive>/dataset`) before
+  rewriting it at every checkpoint; a second Ctrl+C during the final save left a few frames and
+  lost the rest (twice on 2026-12-22). It now writes to `dataset.saving` and swaps it in only when
+  complete; a swap cut between its two renames is undone from `dataset.previous` on the next resume.
+  An empty buffer no longer removes the saved dataset.
+- MP-Net ran a primitive's `on_entry` twice per transition: once in `step()` when the edge fired
+  and again in the caller's following `reset()`. The clamp measure primitive therefore measured
+  twice (two camera handovers, ~15-20 s each) and randomized starts drew their noise twice.
+  `reset()` now returns the transition `step()` already entered; the reset-path walk no longer
+  re-enters either. Regression test in `test_manipulation_primitive_net_step.py`.
+- Primitive observations wait up to 1 s for a camera frame (`CAMERA_READ_TIMEOUT_MS`) instead of
+  LeRobot's 200 ms. A short stall of the D405 right after the measure primitive handed it back
+  crashed the actor with `TimeoutError`.
+- `pyproject.toml` caps LeRobot below 0.6. A fresh `pip install -e .` pulled LeRobot 0.7.1; since
+  0.6, SAC and the reward classifier are no longer under `lerobot.policies.sac`, so the peg
+  insertion env failed on import. LeRobot 0.5.1 has them.
 - `clamp_pose.start_camera_service` checks that the perception container is running and fails
   with a clear message instead of hanging during measure.
 

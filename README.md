@@ -49,7 +49,7 @@ What is still more experimental:
 
 ## Installation
 
-The repository currently targets Python 3.10+ and LeRobot `>=0.5`.
+The repository currently targets Python 3.10+ and LeRobot `>=0.5,<0.6` (LeRobot 0.6 moved SAC out of `lerobot.policies.sac`, which the RL scripts import).
 
 A typical local setup is:
 

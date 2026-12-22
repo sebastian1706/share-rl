@@ -12,6 +12,10 @@ from share.envs.manipulation_primitive.task_frame import ControlMode, ControlSpa
 from share.envs.utils import check_task_frame_robot
 from share.teleoperators import TeleopEvents
 
+# Longest wait for a new camera frame per observation. LeRobot's default (200 ms) turns a short
+# stream hiccup, e.g. while a RealSense settles its auto exposure after a reconnect, into a crash.
+CAMERA_READ_TIMEOUT_MS = 1000
+
 
 class ManipulationPrimitive(gymnasium.Env):
     """Minimal gym env wiring robots, cameras, and task-frame commands."""
@@ -218,7 +222,7 @@ class ManipulationPrimitive(gymnasium.Env):
         obs_dict = {}
 
         for cam_key, cam in self.cameras.items():
-            obs_dict[f"{OBS_IMAGES}.{cam_key}"] = cam.async_read()
+            obs_dict[f"{OBS_IMAGES}.{cam_key}"] = cam.async_read(timeout_ms=CAMERA_READ_TIMEOUT_MS)
 
         for name in self.robot_dict:
             robot_dict_obs_dict = self.robot_dict[name].get_observation()

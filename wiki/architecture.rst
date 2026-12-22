@@ -23,8 +23,11 @@ When a primitive transition fires, MP-Net stores a small boundary context:
 - the previous task-frame origin
 - source and target primitive names
 
-The next primitive receives that context during ``reset()`` via its
-``on_entry(...)`` hook.
+The next primitive is entered in the same ``step()`` and receives that context
+via its ``on_entry(...)`` hook, which runs exactly once per entry. The caller's
+following ``reset()`` returns the reset transition of that entry instead of
+entering the primitive again, so slow or stateful hooks (e.g. a camera-based
+measurement) are not repeated.
 
 Transitions
 -----------

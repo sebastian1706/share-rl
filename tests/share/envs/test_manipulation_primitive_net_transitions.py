@@ -12,6 +12,7 @@ from share.envs.manipulation_primitive_net.transitions import (
     DEFAULT_TARGET_POSE_AXES_INFO_KEY,
     Always,
     OnObservationThreshold,
+    OnRobotSettled,
     OnSuccess,
     OnTargetPoseReached,
     OnTimeLimit,
@@ -127,3 +128,18 @@ def test_target_pose_transition_defaults_to_fixed_pos_axes():
     )
 
     assert outcome.terminated is True
+
+
+def test_robot_settled_transition_fires_only_below_both_speed_limits():
+    """Transition primitive: wait until a lagging compliant arm has come to rest."""
+    def twist(linear, angular):
+        obs = {f"arm.{axis}.ee_vel": linear for axis in ("x", "y", "z")}
+        obs.update({f"arm.{axis}.ee_vel": angular for axis in ("rx", "ry", "rz")})
+        return obs
+
+    transition = OnRobotSettled(source="approach", target="insert", robot_name="arm",
+                                max_linear_speed=0.01, max_angular_speed=0.05)
+    assert not transition.check(twist(0.03, 0.0), {})
+    assert not transition.check(twist(0.0, 0.2), {})
+    outcome = transition.evaluate(twist(0.004, 0.01), {})
+    assert outcome.terminated and outcome.reason == "robot_settled"

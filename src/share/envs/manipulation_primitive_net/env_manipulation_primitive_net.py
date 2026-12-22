@@ -59,6 +59,9 @@ class ManipulationPrimitiveNet(gym.Env):
         self._active = self.config.reset_primitive
         self._last_reset_info: dict[str, Any] = {}
         self._pending_entry_context: PrimitiveEntryContext | None = None
+        # Reset transition of a primitive that step() already entered after a fired edge; the
+        # next reset() hands it out instead of running the entry hook a second time.
+        self._entered_transition: EnvTransition | None = None
         self._episode_step_count = 0
         self._primitive_step_count = 0
         self._needs_full_reset = True
@@ -117,8 +120,9 @@ class ManipulationPrimitiveNet(gym.Env):
 
         Returns:
             The processed transition emitted by the active primitive step. If an
-            outgoing transition fires, the transition metadata indicates the next
-            primitive and ``reset()`` must be called to enter it.
+            outgoing transition fires, the next primitive is entered here (its
+            ``on_entry`` runs once) and the transition metadata names it; the
+            following ``reset()`` returns that entry's reset transition.
         """
         if self._needs_full_reset:
             raise RuntimeError("step() called after MP-Net episode finished; call reset() before stepping again.")
@@ -146,7 +150,17 @@ class ManipulationPrimitiveNet(gym.Env):
             self._episode_step_count = 0
             return transition
 
+        entered = self._pop_entered_transition()
+        if entered is not None:
+            return entered
         return self._enter_active_primitive(seed=seed, options=options, entry_context=self._pending_entry_context)
+
+    def _pop_entered_transition(self) -> EnvTransition | None:
+        """Take the reset transition of a primitive step() already entered, if any."""
+        # getattr: lightweight tests build the net with __new__ and skip __init__.
+        entered = getattr(self, "_entered_transition", None)
+        self._entered_transition = None
+        return entered
 
     def close(self):
         for camera in self.cameras.values():
@@ -188,6 +202,8 @@ class ManipulationPrimitiveNet(gym.Env):
         """
         self._episode_step_count += 1
         self._primitive_step_count += 1
+        # Stepping on without reset() means the caller did not need the entered transition.
+        self._entered_transition = None
         active = self._active
         if active not in self._envs:
             raise KeyError(f"Unknown active primitive '{active}'.")
@@ -263,7 +279,7 @@ class ManipulationPrimitiveNet(gym.Env):
             )
             self._primitive_step_count = 0
             self._active = target
-            self._enter_active_primitive(None, None, self._pending_entry_context)
+            self._entered_transition = self._enter_active_primitive(None, None, self._pending_entry_context)
 
             processed_transition[TransitionKey.REWARD] += result.reward
             processed_transition[TransitionKey.DONE] |= result.terminated
@@ -307,13 +323,8 @@ class ManipulationPrimitiveNet(gym.Env):
             obs = transition[TransitionKey.OBSERVATION]
             info.update(transition[TransitionKey.INFO])  # keep at least prior info dict if env returns empty
 
-            # todo: is this necessary?
-            if self._pending_entry_context is not None and self._active != self.config.start_primitive:
-                entered = self._enter_active_primitive(
-                    seed=None,
-                    options=None,
-                    entry_context=self._pending_entry_context,
-                )
+            # A fired edge already entered the next primitive; continue from its reset observation.
+            if self._active != self.config.start_primitive and (entered := self._pop_entered_transition()) is not None:
                 obs = entered[TransitionKey.OBSERVATION]
                 info.update(entered[TransitionKey.INFO])
 
@@ -333,6 +344,7 @@ class ManipulationPrimitiveNet(gym.Env):
             active when user-facing stepping resumes.
         """
         self._pending_entry_context = None
+        self._entered_transition = None
         self._active = self.config.reset_primitive
         self._shared_runtime_values.clear()
         for name, primitive in self.config.primitives.items():
@@ -349,7 +361,9 @@ class ManipulationPrimitiveNet(gym.Env):
                 obs=transition[TransitionKey.OBSERVATION],
                 info=transition[TransitionKey.INFO],
             )
-            transition = self._enter_active_primitive(
+            # The edge into start_primitive already ran its entry hook inside the walk.
+            entered = self._pop_entered_transition()
+            transition = entered if entered is not None else self._enter_active_primitive(
                 seed=seed,
                 options=options,
                 entry_context=self._pending_entry_context,

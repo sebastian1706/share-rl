@@ -42,7 +42,7 @@ class MockCamera(Camera):
     def read(self):
         return self.async_read()
 
-    def async_read(self):
+    def async_read(self, timeout_ms: float = 200):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
         return np.zeros((self.config.height, self.config.width, 3), dtype=np.uint8)

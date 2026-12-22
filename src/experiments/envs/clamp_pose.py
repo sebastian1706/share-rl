@@ -28,8 +28,17 @@ from scipy.spatial.transform import Rotation
 
 logger = logging.getLogger(__name__)
 
-PERCEPTION_DIR = Path.home() / "Documents" / "object_perception_ros"
-HAND_EYE_DIR = Path.home() / "Documents" / "lerobot_ur" / "outputs" / "hand_eye"
+
+def _projects_or_documents(relative: str) -> Path:
+    """``~/Projects/<relative>``, or the older ``~/Documents/<relative>`` when only that exists."""
+    projects = Path.home() / "Projects" / relative
+    documents = Path.home() / "Documents" / relative
+    return documents if documents.is_dir() and not projects.is_dir() else projects
+
+
+# object_perception_ros checkout and lerobot_ur hand-eye calibrations.
+PERCEPTION_DIR = _projects_or_documents("object_perception_ros")
+HAND_EYE_DIR = _projects_or_documents("lerobot_ur/outputs/hand_eye")
 
 
 # ---- pose conversions (share task-frame poses are world xyz + extrinsic xyz Euler) ----
@@ -197,7 +206,7 @@ def measure_object_in_base(
     perception_dir: Path = PERCEPTION_DIR,
     seconds: float = 1.5,
     reset_wait_s: float = 4.0,
-    max_jitter_mm: float = 1.0,
+    max_jitter_mm: float = 2.0,
     max_jitter_deg: float = 2.0,
     max_tcp_motion_mm: float = 2.0,
     max_tcp_motion_deg: float = 1.0,
